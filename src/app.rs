@@ -1,17 +1,17 @@
 use std::{
+    collections::HashSet,
     env,
-    fs::{File, remove_file},
-    io::{BufRead, BufReader},
-    os::unix::process::CommandExt,
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
-    process::Command,
+    process::{Command, ExitCode},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use vipera::Configuration;
 
 use crate::{
-    api::{call_actions, change_border_label, reload},
+    api::{call_actions, change_border_label, helper_command, reload, with_candidate_file},
+    candidate::Candidate,
     plugin::Plugin,
 };
 
@@ -19,6 +19,8 @@ use crate::{
 pub struct App {
     #[serde(default)]
     pub plugins: Vec<Plugin>,
+    #[serde(skip)]
+    config: PathBuf,
 }
 
 impl vipera::Configuration for App {
@@ -51,96 +53,131 @@ impl vipera::Configuration for App {
 
 impl App {
     pub fn new(config: Option<PathBuf>) -> Result<Self> {
-        if let Some(path) = config {
-            unsafe {
-                std::env::set_var("FZFMENU_CONFIG_PATH", path.to_str().unwrap());
+        let load = || {
+            let mut app = Self::read_in_config()?;
+            let mut names = HashSet::new();
+            ensure!(
+                app.plugins.iter().all(|plugin| names.insert(&plugin.name)),
+                "plugin names must be unique"
+            );
+            app.config = Self::get_config_file()?.canonicalize()?;
+            Ok(app)
+        };
+        let Some(path) = config else {
+            return load();
+        };
+        let path = path.to_str().context("invalid config path")?;
+        let previous = env::var_os("FZFMENU_CONFIG_PATH");
+        unsafe { env::set_var("FZFMENU_CONFIG_PATH", path) };
+        let app = load();
+        unsafe {
+            match previous {
+                Some(path) => env::set_var("FZFMENU_CONFIG_PATH", path),
+                None => env::remove_var("FZFMENU_CONFIG_PATH"),
             }
         }
-        Self::read_in_config()
+        app
     }
 
-    pub fn run(self, mut args: Vec<String>) -> Result<()> {
-        let exe = std::env::current_exe()?.to_str().unwrap().to_owned();
+    pub fn run(self, mut args: Vec<String>, debug: bool) -> Result<ExitCode> {
+        let helper = helper_command(&self.config, debug)?;
         args.extend(
             [
+                "--delimiter=\\t",
+                "--with-nth=2..",
+                "--with-shell=sh -c",
                 "--bind",
-                &format!("start,change:transform({} _controller)", exe),
+                &format!("start,change:transform({helper} _controller)"),
                 "--bind",
-                &format!("enter:become(FZF_SELECTED={{+f}} {} _runner)", exe),
+                &format!(
+                    "enter:become({})",
+                    with_candidate_file(&format!("{helper} _runner"), true)
+                ),
             ]
             .map(|s| s.to_owned()),
         );
-        let err = Command::new("fzf").args(args).exec();
-        bail!(err);
+        let status = Command::new("fzf")
+            .args(args)
+            .env("FZF_DEFAULT_COMMAND", ":")
+            .status()
+            .context("cannot start fzf")?;
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+        Ok(ExitCode::from(code as u8))
     }
 
-    pub fn run_picker(self) -> Result<()> {
-        let query = &env::var("FZF_QUERY").unwrap();
-        if let Some(plugin) = self.active_plugin(query) {
-            plugin.run_picker(query)?;
+    pub fn run_picker(self, query: &str, debug: bool) -> Result<()> {
+        if let Some(plugin) = self.matching_plugin(query) {
+            plugin.run_picker(query, debug)?;
         }
         Ok(())
     }
 
-    pub fn run_runner(self) -> Result<()> {
-        let query = &env::var("FZF_QUERY").unwrap();
-        if let Some(plugin) = self.active_plugin(query) {
-            if plugin.runner.is_none() {
-                return Ok(());
-            }
-            let tempfile = PathBuf::from(env::var("FZF_SELECTED").unwrap());
-            let file = File::open(&tempfile)?;
-            let reader = BufReader::new(file);
-            let selected_items = reader.lines().map_while(Result::ok);
-            for selected in selected_items {
-                plugin.run_runner(&selected)?;
-            }
-            // try cleaning the tempfile
-            let _ = remove_file(tempfile);
-        }
-        Ok(())
-    }
-
-    pub fn run_controller(self) -> Result<()> {
-        let query = &env::var("FZF_QUERY").unwrap();
-        if let Some(plugin) = self.active_plugin(query) {
-            let mut actions = vec![];
-            match self.last_plugin() {
-                Some(last_plugin) => {
-                    if plugin.name != last_plugin.name {
-                        actions.extend(last_plugin.on_leave(query)?);
-                        actions.extend(plugin.on_enter(query)?);
-                    }
-                    if plugin.dynamic.unwrap_or(false) || plugin.name != last_plugin.name {
-                        actions.extend(plugin.on_reload(query)?);
-                        actions.push(change_border_label(format!(" {} ", plugin.name)));
-                        actions.push(reload()?);
-                    }
-                }
-                None => {
-                    actions.extend(plugin.on_enter(query)?);
-                    actions.extend(plugin.on_reload(query)?);
-                    actions.push(change_border_label(format!(" {} ", plugin.name)));
-                    actions.push(reload()?);
-                }
-            }
-            if !actions.is_empty() {
-                call_actions(actions);
+    pub fn run_runner(self, candidates: Vec<Candidate>) -> Result<()> {
+        let Some(first) = candidates.first() else {
+            return Ok(());
+        };
+        ensure!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.plugin == first.plugin),
+            "selected candidates belong to different plugins"
+        );
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == first.plugin)
+            .with_context(|| format!("unknown candidate plugin {:?}", first.plugin))?;
+        if let Some(command) = &plugin.runner {
+            for candidate in candidates {
+                Plugin::run_command(command, Some(&candidate.item), plugin.background)?;
             }
         }
         Ok(())
     }
 
-    fn active_plugin(&self, query: impl AsRef<str>) -> Option<&Plugin> {
+    pub fn run_controller(self, query: &str, border_label: &str, debug: bool) -> Result<()> {
+        let helper = helper_command(&self.config, debug)?;
+        let previous = self
+            .plugins
+            .iter()
+            .find(|plugin| border_label == format!(" {} ", plugin.name));
+        let plugin = self.matching_plugin(query);
+        let switching = previous.map(|plugin| &plugin.name) != plugin.map(|plugin| &plugin.name);
+        let refresh = switching || plugin.is_some_and(|plugin| plugin.dynamic);
+        let mut plugin_actions = vec![];
+
+        if switching {
+            if let Some(last) = previous {
+                plugin_actions.extend(last.on_leave(query)?);
+            }
+            if let Some(plugin) = plugin {
+                plugin_actions.extend(plugin.on_enter(query)?);
+            }
+        }
+        if refresh && let Some(plugin) = plugin {
+            plugin_actions.extend(plugin.on_reload(query)?);
+        }
+
+        let mut actions = Plugin::prepare_actions(plugin_actions, &helper);
+        if refresh {
+            actions.push(change_border_label(plugin.map_or_else(
+                || "".to_owned(),
+                |plugin| format!(" {} ", plugin.name),
+            )));
+            actions.push(reload(&helper));
+        }
+        if !actions.is_empty() {
+            call_actions(actions);
+        }
+        Ok(())
+    }
+
+    fn matching_plugin(&self, query: &str) -> Option<&Plugin> {
         self.plugins
             .iter()
-            .filter(|plugin| query.as_ref().starts_with(&plugin.prefix))
+            .filter(|plugin| query.starts_with(&plugin.prefix))
             .max_by_key(|plugin| plugin.prefix.len())
-    }
-
-    fn last_plugin(&self) -> Option<&Plugin> {
-        let border_label = env::var("FZF_BORDER_LABEL").unwrap();
-        let last_plugin_name = border_label.trim();
-        self.plugins.iter().find(|s| s.name == last_plugin_name)
     }
 }

@@ -1,12 +1,16 @@
 [package]
 name = "fzfmenu"
-version = "0.4.7"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.102"
-clap = { version = "4.5.60", features = ["derive"] }
+base64 = "0.23"
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
 colored = "3.1.1"
-itertools = "0.14.0"
-serde = { version = "1.0.228", features = ["derive"] }
+itertools = "0.15"
+regex = "1.13"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+shell-quote = { version = "0.8", default-features = false, features = ["sh"] }
 vipera = { version = "0.2.4", features = ["toml"], default-features = false }

@@ -9,8 +9,9 @@ __fzfmenu() {
   _arguments -s \
     {-v,--version}'[Print version]' \
     {-h,--help}'[Print help]' \
-    {-c,--config}'[Set configuraton file]:filename:_files' \
-    {-l,--list-plugins}'[List all plugins]'
+    {-c,--config}'[Set configuration file]:filename:_files' \
+    {-l,--list-plugins}'[List all plugins]' \
+    --debug'[Display raw JSON candidates]'
 }
 
 __fzfmenu "$@"
