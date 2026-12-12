@@ -1,0 +1,223 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: linux-x86_64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: macos-arm64
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: macos-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add target
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          archive="fzfmenu-${VERSION}-${{ matrix.asset }}"
+          stage="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/fzfmenu" "$stage/fzfmenu"
+          chmod +x "$stage/fzfmenu"
+          cp LICENSE README.md "$stage/"
+          tar -czf "${archive}.tar.gz" -C "$stage" fzfmenu LICENSE README.md
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            shasum -a 256 "${archive}.tar.gz" > "${archive}.tar.gz.sha256"
+          else
+            sha256sum "${archive}.tar.gz" > "${archive}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            fzfmenu-*.tar.gz
+            fzfmenu-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+          generate_release_notes: true
+
+  sync-metadata:
+    name: Sync Formula and PKGBUILD
+    needs: publish-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Update Formula and PKGBUILD
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          export VERSION
+          export MACOS_ARM64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-macos-arm64.tar.gz.sha256")"
+          export MACOS_X86_64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-macos-x86_64.tar.gz.sha256")"
+          export LINUX_X86_64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-linux-x86_64.tar.gz.sha256")"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          sha256_by_asset = {
+              "macos-arm64": os.environ["MACOS_ARM64_SHA256"],
+              "macos-x86_64": os.environ["MACOS_X86_64_SHA256"],
+              "linux-x86_64": os.environ["LINUX_X86_64_SHA256"],
+          }
+
+          formula_path = Path("Formula/fzfmenu.rb")
+          formula = formula_path.read_text()
+          formula = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\g<1>"{version}"', formula, count=1, flags=re.M)
+          formula = re.sub(
+              r"releases/download/v[^/]+/fzfmenu-[^/]+?-(macos-arm64|macos-x86_64|linux-x86_64)\.tar\.gz",
+              lambda m: f"releases/download/v{version}/fzfmenu-{version}-{m.group(1)}.tar.gz",
+              formula,
+          )
+          lines = formula.splitlines()
+          for i, line in enumerate(lines):
+              if "url " not in line:
+                  continue
+              match = re.search(r"-(macos-arm64|macos-x86_64|linux-x86_64)\.tar\.gz", line)
+              if not match:
+                  continue
+              sha256 = sha256_by_asset[match.group(1)]
+              for j in range(i + 1, min(i + 3, len(lines))):
+                  if "sha256" in lines[j]:
+                      lines[j] = re.sub(r'sha256\s+"[^"]+"', f'sha256 "{sha256}"', lines[j])
+                      break
+          formula_path.write_text("\n".join(lines) + "\n")
+
+          pkgbuild_path = Path("packaging/aur/fzfmenu-bin/PKGBUILD")
+          pkgbuild = pkgbuild_path.read_text()
+          pkgbuild = re.sub(r"^pkgver=[^\n]+", f"pkgver={version}", pkgbuild, count=1, flags=re.M)
+          pkgbuild = re.sub(
+              r"sha256sums=\('[^']+'\)",
+              f"sha256sums=('{sha256_by_asset['linux-x86_64']}')",
+              pkgbuild,
+          )
+          pkgbuild_path.write_text(pkgbuild)
+          PY
+      - name: Commit and push to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/fzfmenu.rb packaging/aur/fzfmenu-bin/PKGBUILD
+          if git diff --cached --quiet; then
+            echo "Metadata already up to date."
+            exit 0
+          fi
+          git commit -m "chore: release ${GITHUB_REF_NAME} [skip ci]"
+          git push origin main
+
+  publish-aur-bin:
+    name: Publish AUR fzfmenu-bin
+    needs: sync-metadata
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Check AUR_SSH_PRIVATE_KEY
+        id: aur-key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publication."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install git and OpenSSH
+        if: steps.aur-key.outputs.configured == 'true'
+        run: pacman -Syu --noconfirm git openssh
+      - name: Checkout main
+        if: steps.aur-key.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Configure git and SSH
+        if: steps.aur-key.outputs.configured == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          git config --global user.name "levinion"
+          git config --global user.email "levinnion@gmail.com"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_aur"
+          chmod 700 "$HOME/.ssh"
+          chmod 600 "$HOME/.ssh/id_aur"
+          cat > "$HOME/.ssh/known_hosts" <<'EOF'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+          cat > "$HOME/.ssh/config" <<'EOF'
+          Host aur.archlinux.org
+            HostName aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/id_aur
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+          EOF
+          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+      - name: Generate .SRCINFO
+        if: steps.aur-key.outputs.configured == 'true'
+        run: |
+          id builder >/dev/null 2>&1 || useradd -m builder
+          workdir="$(mktemp -d)"
+          cp packaging/aur/fzfmenu-bin/PKGBUILD "$workdir/"
+          chown -R builder:builder "$workdir"
+          su builder -s /bin/bash -c "cd '$workdir' && makepkg --printsrcinfo > .SRCINFO"
+          cp "$workdir/.SRCINFO" packaging/aur/fzfmenu-bin/.SRCINFO
+      - name: Push to AUR
+        if: steps.aur-key.outputs.configured == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          aur_dir="$(mktemp -d)/fzfmenu-bin"
+          git clone ssh://aur@aur.archlinux.org/fzfmenu-bin.git "$aur_dir"
+          cp packaging/aur/fzfmenu-bin/PKGBUILD packaging/aur/fzfmenu-bin/.SRCINFO "$aur_dir/"
+          cd "$aur_dir"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date."
+            exit 0
+          fi
+          git commit -m "Update to ${VERSION}"
+          git push origin HEAD:master

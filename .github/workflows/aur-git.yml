@@ -1,0 +1,82 @@
+name: AUR (fzfmenu-git)
+
+on:
+  push:
+    branches: [main]
+    paths: ['packaging/aur/fzfmenu-git/PKGBUILD']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-aur-git:
+    name: Publish AUR fzfmenu-git
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Check AUR_SSH_PRIVATE_KEY
+        id: aur-key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publication."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install git and OpenSSH
+        if: steps.aur-key.outputs.configured == 'true'
+        run: pacman -Syu --noconfirm git openssh
+      - name: Checkout
+        if: steps.aur-key.outputs.configured == 'true'
+        uses: actions/checkout@v4
+      - name: Configure git and SSH
+        if: steps.aur-key.outputs.configured == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          git config --global user.name "levinion"
+          git config --global user.email "levinnion@gmail.com"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_aur"
+          chmod 700 "$HOME/.ssh"
+          chmod 600 "$HOME/.ssh/id_aur"
+          cat > "$HOME/.ssh/known_hosts" <<'EOF'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+          cat > "$HOME/.ssh/config" <<'EOF'
+          Host aur.archlinux.org
+            HostName aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/id_aur
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+          EOF
+          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+      - name: Generate .SRCINFO
+        if: steps.aur-key.outputs.configured == 'true'
+        run: |
+          id builder >/dev/null 2>&1 || useradd -m builder
+          workdir="$(mktemp -d)"
+          cp packaging/aur/fzfmenu-git/PKGBUILD "$workdir/"
+          chown -R builder:builder "$workdir"
+          su builder -s /bin/bash -c "cd '$workdir' && makepkg --printsrcinfo > .SRCINFO"
+          cp "$workdir/.SRCINFO" packaging/aur/fzfmenu-git/.SRCINFO
+      - name: Push to AUR
+        if: steps.aur-key.outputs.configured == 'true'
+        run: |
+          aur_dir="$(mktemp -d)/fzfmenu-git"
+          git clone ssh://aur@aur.archlinux.org/fzfmenu-git.git "$aur_dir"
+          cp packaging/aur/fzfmenu-git/PKGBUILD packaging/aur/fzfmenu-git/.SRCINFO "$aur_dir/"
+          cd "$aur_dir"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date."
+            exit 0
+          fi
+          git commit -m "Update PKGBUILD (${GITHUB_SHA::7})"
+          git push origin HEAD:master
