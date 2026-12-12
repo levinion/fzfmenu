@@ -489,13 +489,14 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "vipera"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e65ca5c244d878a505777dccac1ebe8d6de167d971673d8fd6fbc793500b0968"
+checksum = "387f044cb234f430e3d96abee716392c3e441082fee290eef745fb98f6c0f8a0"
 dependencies = [
- "anyhow",
  "serde",
+ "serde_json",
  "shellexpand",
+ "thiserror",
  "toml",
 ]
 

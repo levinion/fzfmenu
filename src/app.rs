@@ -1,13 +1,12 @@
 use std::{
     collections::HashSet,
-    env,
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{Command, ExitCode},
 };
 
 use anyhow::{Context, Result, ensure};
-use vipera::Configuration;
+use vipera::Vipera;
 
 use crate::{
     api::{call_actions, change_border_label, helper_command, reload, with_candidate_file},
@@ -23,60 +22,33 @@ pub struct App {
     config: PathBuf,
 }
 
-impl vipera::Configuration for App {
-    fn vipera() -> Result<vipera::Vipera> {
-        let vipera = vipera::Vipera::new();
-        if let Ok(path) = std::env::var("FZFMENU_CONFIG_PATH") {
-            let path = PathBuf::from(path);
-            let vipera = vipera
-                .set_config_name(
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .context(format!("Invalid config path: {:?}", path))?,
-                )?
-                .add_config_path(
-                    path.parent()
-                        .context(format!("Invalid config path: {:?}", path))?
-                        .to_str()
-                        .unwrap(),
-                )?;
-            Ok(vipera)
-        } else {
-            let vipera = vipera
-                .set_config_name("config.toml")?
-                .add_config_path("$HOME/.config/fzfmenu")?
-                .add_config_path("/etc/fzfmenu")?;
-            Ok(vipera)
-        }
-    }
-}
-
 impl App {
     pub fn new(config: Option<PathBuf>) -> Result<Self> {
-        let load = || {
-            let mut app = Self::read_in_config()?;
-            let mut names = HashSet::new();
-            ensure!(
-                app.plugins.iter().all(|plugin| names.insert(&plugin.name)),
-                "plugin names must be unique"
-            );
-            app.config = Self::get_config_file()?.canonicalize()?;
-            Ok(app)
+        let explicit = config.or_else(|| {
+            std::env::var_os("FZFMENU_CONFIG_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let vipera = match explicit {
+            Some(path) => Vipera::new().set_config_file(path),
+            None => Vipera::new()
+                .set_config_name("config.toml")
+                .add_xdg_config_path("fzfmenu")
+                .add_config_path("/etc/fzfmenu"),
         };
-        let Some(path) = config else {
-            return load();
-        };
-        let path = path.to_str().context("invalid config path")?;
-        let previous = env::var_os("FZFMENU_CONFIG_PATH");
-        unsafe { env::set_var("FZFMENU_CONFIG_PATH", path) };
-        let app = load();
-        unsafe {
-            match previous {
-                Some(path) => env::set_var("FZFMENU_CONFIG_PATH", path),
-                None => env::remove_var("FZFMENU_CONFIG_PATH"),
-            }
-        }
-        app
+        let loaded = vipera.load::<Self>()?;
+        let mut app = loaded.value;
+        let mut names = HashSet::new();
+        ensure!(
+            app.plugins.iter().all(|plugin| names.insert(&plugin.name)),
+            "plugin names must be unique"
+        );
+        app.config = loaded
+            .files
+            .first()
+            .context("no config file loaded")?
+            .canonicalize()?;
+        Ok(app)
     }
 
     pub fn run(self, mut args: Vec<String>, debug: bool) -> Result<ExitCode> {
