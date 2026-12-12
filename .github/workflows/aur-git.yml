@@ -28,10 +28,12 @@ jobs:
           fi
       - name: Install git and OpenSSH
         if: steps.aur-key.outputs.configured == 'true'
-        run: pacman -Syu --noconfirm git openssh
+        run: pacman -Sy --noconfirm --needed --disable-sandbox git openssh
       - name: Checkout
         if: steps.aur-key.outputs.configured == 'true'
         uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Configure git and SSH
         if: steps.aur-key.outputs.configured == 'true'
         env:
