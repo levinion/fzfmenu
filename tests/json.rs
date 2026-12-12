@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -67,7 +68,7 @@ runner = '''printf '%s\n' "$FZFMENU_ITEM" >> "$TEST_ITEMS_OUT"'''
             .arg(&self.config)
             .env_remove("FZFMENU_CONFIG_PATH")
             .env("FZF_QUERY", query)
-            .env("FZF_BORDER_LABEL", "")
+            .env_remove("FZFMENU_STATE_FILE")
             .env("TEST_ITEMS", self.path("items.json"))
             .env("TEST_ITEMS_OUT", self.path("items.out"));
         command
@@ -98,9 +99,11 @@ runner = '''printf '%s\n' "$FZFMENU_ITEM" >> "$TEST_ITEMS_OUT"'''
     }
 
     fn controller(&self, query: &str, label: &str) -> Output {
+        let state = self.path("fzfmenu.state");
+        fs::write(&state, label.trim()).unwrap();
         self.command(query)
             .arg("_controller")
-            .env("FZF_BORDER_LABEL", label)
+            .env("FZFMENU_STATE_FILE", &state)
             .env("TEST_HOOK_LOG", self.path("hooks.out"))
             .output()
             .unwrap()
@@ -135,6 +138,23 @@ fn json_lines(path: PathBuf) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn wait_for_json_lines(path: &PathBuf, expected: usize) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(contents) = fs::read_to_string(path) {
+            let records: Vec<Value> = contents
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if records.len() >= expected {
+                return records;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn prepared_command(actions: &str, action: &str) -> String {
@@ -203,7 +223,7 @@ fn candidate_files_handle_large_multiselections() {
         json!({"plugin":"json", "item":{"name":"same", "padding":"x".repeat(1024)}}).to_string();
     let data = format!("{row}\n").repeat(4096);
     stdout(fixture.runner(&data));
-    assert!(!fixture.path("selected").exists());
+    assert!(fixture.path("selected").exists());
     assert!(!fixture.path("items.out").exists());
 }
 
@@ -299,7 +319,7 @@ on_enter_script = "exit 7"
         let output = fixture.runner(&format!("{first}\n{invalid}\n"));
         assert!(!output.status.success());
         assert!(!fixture.path("items.out").exists());
-        assert!(!fixture.path("selected").exists());
+        assert!(fixture.path("selected").exists());
     }
     let output = fixture.runner(&json!({"plugin":"unknown", "item":{}}).to_string());
     assert!(!output.status.success());
@@ -491,11 +511,18 @@ sys.exit(int(os.environ['TEST_STATUS']))
             .env("TEST_STATUS", "7")
             .output()
             .unwrap();
-        assert!(!failed.status.success());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains("candidate command exited"));
-        let records = json_lines(fixture.path("items.out"));
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["pid"] == records[0]["group"], background);
+        let records = if background {
+            assert!(failed.status.success());
+            wait_for_json_lines(&fixture.path("items.out"), 2)
+        } else {
+            assert!(!failed.status.success());
+            assert!(String::from_utf8_lossy(&failed.stderr).contains("candidate command exited"));
+            json_lines(fixture.path("items.out"))
+        };
+        assert_eq!(records.len(), if background { 2 } else { 1 });
+        for record in &records {
+            assert_eq!(record["pid"] == record["group"], background);
+        }
         stdout(
             fixture
                 .shell(command, data.lines().next().unwrap())
@@ -505,8 +532,13 @@ sys.exit(int(os.environ['TEST_STATUS']))
                 .unwrap(),
         );
         let records = json_lines(fixture.path("items.out"));
-        assert_eq!(records[0]["item"], records[1]["item"]);
-        assert_ne!(records[1]["pid"], records[1]["group"]);
+        let shell_record = records.last().unwrap();
+        assert!(
+            records[..records.len() - 1]
+                .iter()
+                .any(|record| record["item"] == shell_record["item"])
+        );
+        assert_ne!(shell_record["pid"], shell_record["group"]);
     }
     let fixture = Fixture::new();
     let failed = fixture.shell("exit 7", "").output().unwrap();
@@ -552,7 +584,7 @@ on_reload = ['change-header(next-reload)']
 }
 
 #[test]
-fn border_label_tracks_empty_plugins_and_leaving_to_no_match() {
+fn state_file_tracks_empty_plugins_and_leaving_to_no_match() {
     let fixture = Fixture::new();
     fixture.set_items(json!([]));
     let config = fs::read_to_string(&fixture.config).unwrap();
@@ -703,7 +735,7 @@ while [ "$#" -gt 0 ]; do
     fi
     shift
 done
-export FZF_BORDER_LABEL=''
+printf '%s' "$FZFMENU_STATE_FILE" > "$TEST_STATE_FILE_OUT"
 eval "$controller" > "$TEST_ACTIONS_OUT"
 actions=$(cat "$TEST_ACTIONS_OUT")
 picker=${{actions##*reload(}}
@@ -738,6 +770,7 @@ exit {code}
             .env("TEST_RUNNER_TMPDIR_OUT", fixture.path("runner-tmpdir.out"))
             .env("TEST_ARGS_OUT", fixture.path("args.out"))
             .env("TEST_SELECTED", fixture.path("selected"))
+            .env("TEST_STATE_FILE_OUT", fixture.path("state-file.out"))
             .env("TEST_ACTIONS_OUT", fixture.path("actions.out"))
             .env("TEST_ROWS_OUT", fixture.path("rows.out"))
             .output()
@@ -758,7 +791,11 @@ exit {code}
         );
         let args = fs::read_to_string(fixture.path("args.out")).unwrap();
         assert!(args.contains("{+f1}"));
+        assert!(args.contains("_runner --cleanup"));
         assert!(!fixture.path("selected").exists());
+        let state_file = fs::read_to_string(fixture.path("state-file.out")).unwrap();
+        assert!(!state_file.is_empty());
+        assert!(!PathBuf::from(&state_file).exists());
         assert!(args.contains("--with-nth=2.."));
         assert_eq!(json_lines(fixture.path("items.out")).len(), 2);
         let rows = fs::read_to_string(fixture.path("rows.out")).unwrap();
@@ -827,7 +864,7 @@ on_enter = ['''execute-silent(IFS= read -r input; printf '%s\n%s' "$input" "$FZF
     let output = stdout(child.wait_with_output().unwrap());
     let candidate: Value = serde_json::from_str(first).unwrap();
     assert_eq!(output, format!("original stdin\n{}", candidate["item"]));
-    assert!(!file.exists());
+    assert!(file.exists());
 }
 
 #[test]

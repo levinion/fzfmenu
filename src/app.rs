@@ -1,15 +1,21 @@
 use std::{
     collections::HashSet,
+    env,
+    fs::{self, File},
     os::unix::process::ExitStatusExt,
-    path::PathBuf,
-    process::{Command, ExitCode},
+    path::{Path, PathBuf},
+    process::{self, Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use vipera::Vipera;
 
 use crate::{
-    api::{call_actions, change_border_label, helper_command, reload, with_candidate_file},
+    api::{
+        call_actions, change_border_label, helper_command, prepare_actions, reload,
+        with_candidate_file,
+    },
     candidate::Candidate,
     plugin::Plugin,
 };
@@ -20,6 +26,37 @@ pub struct App {
     pub plugins: Vec<Plugin>,
     #[serde(skip)]
     config: PathBuf,
+}
+
+struct StateFileGuard {
+    path: PathBuf,
+}
+
+impl StateFileGuard {
+    fn create() -> Result<Self> {
+        let directory = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(env::temp_dir);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let path = directory.join(format!("fzfmenu-{}-{timestamp}.state", process::id()));
+        File::create(&path).with_context(|| format!("cannot create state file {path:?}"))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StateFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 impl App {
@@ -52,6 +89,7 @@ impl App {
     }
 
     pub fn run(self, mut args: Vec<String>, debug: bool) -> Result<ExitCode> {
+        let state_file = StateFileGuard::create()?;
         let helper = helper_command(&self.config, debug)?;
         args.extend(
             [
@@ -63,7 +101,7 @@ impl App {
                 "--bind",
                 &format!(
                     "enter:become({})",
-                    with_candidate_file(&format!("{helper} _runner"), true)
+                    with_candidate_file(&format!("{helper} _runner --cleanup"), true)
                 ),
             ]
             .map(|s| s.to_owned()),
@@ -71,6 +109,7 @@ impl App {
         let status = Command::new("fzf")
             .args(args)
             .env("FZF_DEFAULT_COMMAND", ":")
+            .env("FZFMENU_STATE_FILE", state_file.path())
             .status()
             .context("cannot start fzf")?;
         let code = status
@@ -109,12 +148,15 @@ impl App {
         Ok(())
     }
 
-    pub fn run_controller(self, query: &str, border_label: &str, debug: bool) -> Result<()> {
+    pub fn run_controller(self, query: &str, state_file: Option<&Path>, debug: bool) -> Result<()> {
         let helper = helper_command(&self.config, debug)?;
-        let previous = self
-            .plugins
-            .iter()
-            .find(|plugin| border_label == format!(" {} ", plugin.name));
+        let previous_name = state_file
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map(|contents| contents.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        let previous = previous_name
+            .as_deref()
+            .and_then(|name| self.plugins.iter().find(|plugin| plugin.name == name));
         let plugin = self.matching_plugin(query);
         let switching = previous.map(|plugin| &plugin.name) != plugin.map(|plugin| &plugin.name);
         let refresh = switching || plugin.is_some_and(|plugin| plugin.dynamic);
@@ -131,8 +173,12 @@ impl App {
         if refresh && let Some(plugin) = plugin {
             plugin_actions.extend(plugin.on_reload(query)?);
         }
+        if switching && let Some(path) = state_file {
+            fs::write(path, plugin.map_or("", |plugin| plugin.name.as_str()))
+                .with_context(|| format!("cannot write state file {path:?}"))?;
+        }
 
-        let mut actions = Plugin::prepare_actions(plugin_actions, &helper);
+        let mut actions = prepare_actions(plugin_actions, &helper);
         if refresh {
             actions.push(change_border_label(plugin.map_or_else(
                 || "".to_owned(),
@@ -151,5 +197,100 @@ impl App {
             .iter()
             .filter(|plugin| query.starts_with(&plugin.prefix))
             .max_by_key(|plugin| plugin.prefix.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use super::{App, Plugin};
+
+    fn plugin(name: &str, prefix: &str) -> Plugin {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "prefix": prefix,
+            "picker": "true",
+            "format": "{name}",
+        }))
+        .unwrap()
+    }
+
+    fn hooked_plugin(name: &str, prefix: &str, log: &std::path::Path) -> Plugin {
+        let mut plugin = plugin(name, prefix);
+        let script = |kind: &str| Some(format!("printf '{kind}{name}\\n' >> '{}'", log.display()));
+        plugin.on_enter_script = script("enter");
+        plugin.on_leave_script = script("leave");
+        plugin.on_reload_script = script("reload");
+        plugin
+    }
+
+    fn app(plugins: Vec<Plugin>, config: PathBuf) -> App {
+        App { plugins, config }
+    }
+
+    #[test]
+    fn matching_plugin_prefers_longest_prefix_and_falls_back_to_empty() {
+        let app = app(
+            vec![
+                plugin("short", "a "),
+                plugin("long", "a b "),
+                plugin("fallback", ""),
+            ],
+            PathBuf::from("config.toml"),
+        );
+        assert_eq!(app.matching_plugin("a b c").unwrap().name, "long");
+        assert_eq!(app.matching_plugin("a c").unwrap().name, "short");
+        assert_eq!(app.matching_plugin("zzz").unwrap().name, "fallback");
+    }
+
+    #[test]
+    fn matching_plugin_returns_none_without_match() {
+        let only = app(vec![plugin("only", "a ")], PathBuf::from("config.toml"));
+        assert!(only.matching_plugin("zzz").is_none());
+        let empty = app(vec![], PathBuf::from("config.toml"));
+        assert!(empty.matching_plugin("zzz").is_none());
+    }
+
+    #[test]
+    fn run_controller_tracks_previous_plugin_in_state_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("hooks.log");
+        let state = directory.path().join("fzfmenu.state");
+        let config = directory.path().join("config.toml");
+        let make_app = || {
+            app(
+                vec![
+                    hooked_plugin("pluginA", "a ", &log),
+                    hooked_plugin("pluginB", "b ", &log),
+                ],
+                config.clone(),
+            )
+        };
+
+        // None -> pluginA (state file does not exist yet)
+        make_app()
+            .run_controller("a query", Some(&state), false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&state).unwrap(), "pluginA");
+        // pluginA -> pluginB
+        make_app()
+            .run_controller("b query", Some(&state), false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&state).unwrap(), "pluginB");
+        // pluginB -> None
+        make_app()
+            .run_controller("zzz", Some(&state), false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&state).unwrap(), "");
+        // None -> None: no further hook activity
+        make_app()
+            .run_controller("zzz", Some(&state), false)
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "enterpluginA\nreloadpluginA\nleavepluginA\nenterpluginB\nreloadpluginB\nleavepluginB\n"
+        );
     }
 }

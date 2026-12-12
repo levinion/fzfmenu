@@ -45,6 +45,8 @@ enum SubCommand {
         selected: Option<String>,
         #[arg(long)]
         command: Option<String>,
+        #[arg(long)]
+        cleanup: bool,
     },
     #[clap(name = "_controller", hide = true)]
     Controller,
@@ -68,11 +70,15 @@ fn main() -> Result<ExitCode> {
             let query = || env::var("FZF_QUERY").context("missing FZF_QUERY");
             match subcommand {
                 SubCommand::Picker => App::new(cli.config)?.run_picker(&query()?, cli.debug),
-                SubCommand::Runner { selected, command } => {
+                SubCommand::Runner {
+                    selected,
+                    command,
+                    cleanup,
+                } => {
                     let candidates = selected
                         .as_deref()
                         .filter(|path| !path.is_empty())
-                        .map(|path| Candidate::read(Path::new(path)))
+                        .map(|path| Candidate::read(Path::new(path), cleanup))
                         .transpose()?
                         .unwrap_or_default();
                     match command {
@@ -90,8 +96,14 @@ fn main() -> Result<ExitCode> {
                     }
                 }
                 SubCommand::Controller => {
-                    let label = env::var("FZF_BORDER_LABEL").unwrap_or_default();
-                    App::new(cli.config)?.run_controller(&query()?, &label, cli.debug)
+                    let state_file = env::var_os("FZFMENU_STATE_FILE")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from);
+                    App::new(cli.config)?.run_controller(
+                        &query()?,
+                        state_file.as_deref(),
+                        cli.debug,
+                    )
                 }
             }?;
             Ok(ExitCode::SUCCESS)

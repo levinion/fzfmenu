@@ -2,30 +2,46 @@ use std::{
     fmt,
     os::unix::process::CommandExt,
     process::{Command, Stdio},
-    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use colored::Colorize;
-use itertools::Itertools;
-use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
-use crate::{api::with_candidate_file, candidate::Candidate};
-
-static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([^{}]+)\}").unwrap());
+use crate::candidate::Candidate;
 
 fn replace_fields(template: &str, item: &Map<String, Value>) -> String {
-    FIELD
-        .replace_all(template, |captures: &Captures<'_>| {
-            match item.get(&captures[1]) {
-                Some(Value::String(value)) => value.clone(),
-                Some(value) => value.to_string(),
-                None => captures[0].to_owned(),
+    let bytes = template.as_bytes();
+    let mut result = String::with_capacity(template.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'{' {
+            let mut end = index + 1;
+            let found = loop {
+                if end >= bytes.len() {
+                    break None;
+                }
+                match bytes[end] {
+                    b'}' => break Some(end),
+                    b'{' => break None,
+                    _ => end += 1,
+                }
+            };
+            if let Some(end) = found.filter(|end| *end > index + 1) {
+                match item.get(&template[index + 1..end]) {
+                    Some(Value::String(value)) => result.push_str(value),
+                    Some(value) => result.push_str(&value.to_string()),
+                    None => result.push_str(&template[index..=end]),
+                }
+                index = end + 1;
+                continue;
             }
-        })
-        .into_owned()
+        }
+        let character = template[index..].chars().next().unwrap();
+        result.push(character);
+        index += character.len_utf8();
+    }
+    result
 }
 
 #[derive(serde::Deserialize)]
@@ -104,58 +120,17 @@ impl Plugin {
         let mut cmd = Command::new("sh");
         cmd.env("FZFMENU_ITEM", item).args(["-c", command]);
         if background {
-            cmd.process_group(0);
+            cmd.process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.spawn()
+                .context("cannot spawn background candidate command")?;
+            return Ok(());
         }
         let status = cmd.status()?;
         ensure!(status.success(), "candidate command exited with {status}");
         Ok(())
-    }
-
-    pub fn prepare_actions(actions: Vec<String>, helper: &str) -> Vec<String> {
-        actions
-            .into_iter()
-            .map(|source| {
-                let Some(index) = source.find(|c: char| !c.is_ascii_lowercase() && c != '-') else {
-                    return source;
-                };
-                let (name, argument) = source.split_at(index);
-                let command = match argument.as_bytes()[0] {
-                    b':' => Some(&argument[1..]),
-                    b'(' => argument[1..].strip_suffix(')'),
-                    b'[' => argument[1..].strip_suffix(']'),
-                    b'{' => argument[1..].strip_suffix('}'),
-                    b'<' => argument[1..].strip_suffix('>'),
-                    delimiter @ (b'~' | b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*'
-                    | b';' | b'/' | b'|') => argument[1..].strip_suffix(delimiter as char),
-                    _ => None,
-                };
-                let Some(command) = command else {
-                    return source;
-                };
-                let shell = matches!(
-                    name,
-                    "execute"
-                        | "execute-silent"
-                        | "become"
-                        | "reload"
-                        | "reload-sync"
-                        | "preview"
-                        | "change-preview"
-                        | "transform"
-                ) || name.starts_with("transform-")
-                    || name.starts_with("bg-transform");
-                if !shell || command.is_empty() {
-                    return source;
-                }
-                // Encoding keeps arbitrary shell syntax out of fzf's action and placeholder parsers.
-                let command = STANDARD.encode(command);
-                // {q} lets fzf run commands even without a highlighted item.
-                format!(
-                    "{name}(: {{q}}; {})",
-                    with_candidate_file(&format!("{helper} _runner --command {command}"), false)
-                )
-            })
-            .collect()
     }
 
     fn hook_actions(
@@ -180,7 +155,7 @@ impl Plugin {
                 .context("hook script output must be UTF-8")?
                 .lines()
                 .map(str::to_owned)
-                .collect_vec()
+                .collect::<Vec<_>>()
         } else {
             vec![]
         };
@@ -238,5 +213,58 @@ impl fmt::Display for Plugin {
         } else {
             write!(f, "{}", name_line)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Map, json};
+
+    use super::{Plugin, replace_fields};
+
+    fn item() -> Map<String, serde_json::Value> {
+        json!({"name": "alice", "count": 42, "ratio": 1.5, "enabled": true})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn replace_fields_handles_string_number_and_bool_values() {
+        assert_eq!(
+            replace_fields("hello {name} {count} {ratio} {enabled}", &item()),
+            "hello alice 42 1.5 true"
+        );
+    }
+
+    #[test]
+    fn replace_fields_preserves_missing_and_unclosed_placeholders() {
+        assert_eq!(replace_fields("{missing}", &item()), "{missing}");
+        assert_eq!(replace_fields("open {name", &item()), "open {name");
+        assert_eq!(replace_fields("{}", &item()), "{}");
+        assert_eq!(replace_fields("{{name}}", &item()), "{alice}");
+        assert_eq!(replace_fields("no fields", &item()), "no fields");
+    }
+
+    #[test]
+    fn background_run_command_returns_without_waiting() {
+        let started = Instant::now();
+        Plugin::run_command("sleep 5", None, true).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "background command blocked for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn foreground_run_command_reports_failure() {
+        let error = Plugin::run_command("exit 7", None, false).unwrap_err();
+        assert!(
+            error.to_string().contains("candidate command exited"),
+            "{error}"
+        );
     }
 }

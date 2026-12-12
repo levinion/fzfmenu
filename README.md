@@ -83,7 +83,7 @@ Run `fzfmenu` and type `kl firefox` to find Firefox processes. The menu shows th
 | `preview` | Optional | Shell command that previews the highlighted item. |
 | `dynamic` | `false` | Re-run the picker when the query changes. Otherwise, fzf filters the existing candidates. |
 | `multiple` | `false` | Enable multi-select; the runner is called once per selected object. |
-| `background` | `false` | Run the runner in a separate process group. |
+| `background` | `false` | Run the runner detached in its own process group without waiting for it. |
 
 When several prefixes match, the longest one wins. In this example, `prefix = "kl "` means `kl firefox` activates the killer plugin and gives its picker the query `firefox`.
 
@@ -132,7 +132,7 @@ Quote the extracted value to pass it as one shell argument. You can read any fie
 
 ### Hooks
 
-Hooks run [fzf actions](https://github.com/junegunn/fzf/blob/master/man/man1/fzf.1) when a plugin is entered, refreshed or left. fzfmenu uses the border label to identify the active plugin, even when no candidates match; leave that label under fzfmenu's control:
+Hooks run [fzf actions](https://github.com/junegunn/fzf/blob/master/man/man1/fzf.1) when a plugin is entered, refreshed or left. fzfmenu tracks the active plugin in a temporary state file, even when no candidates match; the border label is display-only:
 
 | Hook | When it runs |
 | --- | --- |
