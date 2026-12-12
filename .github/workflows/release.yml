@@ -237,5 +237,5 @@ jobs:
               git commit -m "chore: release v${VERSION}"
               git push origin HEAD:master
             fi
-            cd /
+            cd "$GITHUB_WORKSPACE"
           done
