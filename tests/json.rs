@@ -471,6 +471,46 @@ fn picker_accepts_jsonl_items() {
 }
 
 #[test]
+fn fields_picker_parses_plain_text_lines_without_format() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        r#"
+[[plugins]]
+name = "text"
+prefix = "t "
+picker = '''printf '1234  /usr/bin/firefox --new-window\n5678\t/usr/bin/foot\n\n91011\n' '''
+fields = ["pid", "command"]
+runner = '''printf '%s\n' "$FZFMENU_ITEM" >> "$TEST_ITEMS_OUT"'''
+"#,
+    )
+    .unwrap();
+    let rows = stdout(
+        fixture
+            .command("t firefox")
+            .arg("_picker")
+            .output()
+            .unwrap(),
+    );
+    let lines: Vec<&str> = rows.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0].split_once('\t').unwrap().1,
+        "t 1234  /usr/bin/firefox --new-window"
+    );
+    assert_eq!(lines[1].split_once('\t').unwrap().1, "t 5678 /usr/bin/foot");
+    stdout(fixture.runner(&selection(&rows)));
+    assert_eq!(
+        json_lines(fixture.path("items.out")),
+        vec![
+            json!({"pid": "1234", "command": "/usr/bin/firefox --new-window"}),
+            json!({"pid": "5678", "command": "/usr/bin/foot"}),
+            json!({"pid": "91011", "command": ""})
+        ]
+    );
+}
+
+#[test]
 fn keys_bind_on_enter_unbind_on_leave_and_run_from_key_subcommand() {
     let fixture = Fixture::new();
     let config = fs::read_to_string(&fixture.config).unwrap();

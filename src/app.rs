@@ -83,6 +83,15 @@ impl App {
             app.plugins.iter().all(|plugin| names.insert(&plugin.name)),
             "plugin names must be unique"
         );
+        ensure!(
+            app.plugins.iter().all(|plugin| {
+                let Some(fields) = &plugin.fields else {
+                    return true;
+                };
+                !fields.is_empty() && plugin.delimiter.as_deref() != Some("")
+            }),
+            "plugin fields must not be empty and delimiter must not be empty"
+        );
         app.config = loaded
             .files
             .first()
@@ -389,5 +398,28 @@ mod tests {
         rebuild().run_runner(vec![]).unwrap();
         rebuild().run_key("ctrl-y", vec![], None).unwrap();
         assert!(!log.exists());
+    }
+
+    #[test]
+    fn new_rejects_empty_fields_and_empty_delimiter() {
+        let directory = tempfile::tempdir().unwrap();
+        let load = |plugins: &str| {
+            let config = directory.path().join("config.toml");
+            fs::write(
+                &config,
+                format!("[[plugins]]\nname = \"x\"\nprefix = \"x \"\npicker = \"true\"\n{plugins}"),
+            )
+            .unwrap();
+            super::App::new(Some(config))
+        };
+        let error = load("fields = []\n").err().unwrap();
+        assert!(error.to_string().contains("fields"), "{error}");
+        let error = load("fields = [\"path\"]\ndelimiter = \"\"\n")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("delimiter"), "{error}");
+        let app = load("fields = [\"path\"]\ndelimiter = \":\"\n").unwrap();
+        assert_eq!(app.plugins.len(), 1);
+        assert!(app.plugins[0].format.is_none());
     }
 }

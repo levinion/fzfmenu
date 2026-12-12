@@ -140,13 +140,55 @@ fn parse_picker_output(stdout: &[u8]) -> Result<Vec<Map<String, Value>>> {
     Ok(items)
 }
 
+fn parse_delimited_lines(
+    stdout: &str,
+    fields: &[String],
+    delimiter: Option<&str>,
+) -> Vec<(String, Map<String, Value>)> {
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts: Vec<&str> = match delimiter {
+            Some(delimiter) => line.splitn(fields.len(), delimiter).collect(),
+            None => {
+                let mut parts = Vec::new();
+                let mut rest = line.trim_start_matches([' ', '\t']);
+                for _ in 1..fields.len() {
+                    match rest.find([' ', '\t']) {
+                        Some(index) => {
+                            parts.push(&rest[..index]);
+                            rest = rest[index..].trim_start_matches([' ', '\t']);
+                        }
+                        None => break,
+                    }
+                }
+                parts.push(rest.trim());
+                parts
+            }
+        };
+        while parts.len() < fields.len() {
+            parts.push("");
+        }
+        let mut item = Map::new();
+        for (field, value) in fields.iter().zip(parts) {
+            item.insert(field.clone(), Value::String(value.to_owned()));
+        }
+        lines.push((line.to_owned(), item));
+    }
+    lines
+}
+
 #[derive(serde::Deserialize)]
 pub struct Plugin {
     pub name: String,
     pub description: Option<String>,
     pub prefix: String,
     pub picker: String,
-    pub format: String,
+    pub fields: Option<Vec<String>>,
+    pub delimiter: Option<String>,
+    pub format: Option<String>,
     pub runner: Option<String>,
     #[serde(default)]
     pub dynamic: bool,
@@ -236,18 +278,28 @@ impl Plugin {
             self.name,
             output.status
         );
-        let items = parse_picker_output(&output.stdout).with_context(|| {
-            format!(
-                "picker for {} must output a JSON object array or JSONL objects",
-                self.name
-            )
-        })?;
-        for item in items {
-            let display = if debug {
-                serde_json::to_string(&item)?
-            } else {
-                replace_fields(&self.format, &item).replace(['\r', '\n', '\t', '\0'], " ")
-            };
+        let entries: Vec<(Option<String>, Map<String, Value>)> = if let Some(fields) = &self.fields
+        {
+            let text = std::str::from_utf8(&output.stdout)
+                .with_context(|| format!("picker for {} must output UTF-8", self.name))?;
+            parse_delimited_lines(text, fields, self.delimiter.as_deref())
+                .into_iter()
+                .map(|(raw, item)| (Some(raw), item))
+                .collect()
+        } else {
+            parse_picker_output(&output.stdout)
+                .with_context(|| {
+                    format!(
+                        "picker for {} must output a JSON object array or JSONL objects",
+                        self.name
+                    )
+                })?
+                .into_iter()
+                .map(|item| (None, item))
+                .collect()
+        };
+        for (raw, item) in entries {
+            let display = self.display_text(&item, raw.as_deref(), debug)?;
             let candidate = Candidate {
                 plugin: self.name.clone(),
                 item,
@@ -259,6 +311,24 @@ impl Plugin {
             );
         }
         Ok(())
+    }
+
+    fn display_text(
+        &self,
+        item: &Map<String, Value>,
+        raw: Option<&str>,
+        debug: bool,
+    ) -> Result<String> {
+        if debug {
+            return Ok(serde_json::to_string(item)?);
+        }
+        if let Some(format) = &self.format {
+            return Ok(replace_fields(format, item).replace(['\r', '\n', '\t', '\0'], " "));
+        }
+        match raw {
+            Some(raw) => Ok(raw.replace(['\r', '\n', '\t', '\0'], " ")),
+            None => Ok(serde_json::to_string(item)?.replace(['\r', '\n', '\t', '\0'], " ")),
+        }
     }
 
     pub fn run_command(
@@ -413,7 +483,8 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::{
-        KeyAction, KeyMode, Plugin, parse_picker_output, render_command, replace_fields, sh_quote,
+        KeyAction, KeyMode, Plugin, parse_delimited_lines, parse_picker_output, render_command,
+        replace_fields, sh_quote,
     };
 
     fn item() -> Map<String, serde_json::Value> {
@@ -568,5 +639,111 @@ mod tests {
         let left = plugin.on_leave("j query").unwrap();
         assert!(left.iter().any(|a| a == "hide-preview"), "{left:?}");
         assert!(left.iter().any(|a| a == "unbind(ctrl-y)"), "{left:?}");
+    }
+
+    fn fields(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_delimited_lines_splits_on_whitespace_with_remainder_in_last_field() {
+        let lines = parse_delimited_lines(
+            "1234  /usr/bin/firefox --new-window\n",
+            &fields(&["pid", "command"]),
+            None,
+        );
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, "1234  /usr/bin/firefox --new-window");
+        assert_eq!(lines[0].1["pid"], "1234");
+        assert_eq!(lines[0].1["command"], "/usr/bin/firefox --new-window");
+
+        let lines = parse_delimited_lines(
+            "  1\tuser  root shell\n",
+            &fields(&["id", "name", "rest"]),
+            None,
+        );
+        assert_eq!(lines[0].1["id"], "1");
+        assert_eq!(lines[0].1["name"], "user");
+        assert_eq!(lines[0].1["rest"], "root shell");
+    }
+
+    #[test]
+    fn parse_delimited_lines_supports_single_column() {
+        let lines = parse_delimited_lines("  /tmp/some file.txt  \n", &fields(&["path"]), None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1["path"], "/tmp/some file.txt");
+    }
+
+    #[test]
+    fn parse_delimited_lines_splits_on_custom_delimiter() {
+        let lines = parse_delimited_lines("a\tb\tc\td\n", &fields(&["x", "y", "z"]), Some("\t"));
+        assert_eq!(lines[0].1["x"], "a");
+        assert_eq!(lines[0].1["y"], "b");
+        assert_eq!(lines[0].1["z"], "c\td");
+
+        let lines =
+            parse_delimited_lines("one:two:three:four\n", &fields(&["x", "y", "z"]), Some(":"));
+        assert_eq!(lines[0].1["z"], "three:four");
+    }
+
+    #[test]
+    fn parse_delimited_lines_skips_blank_lines_and_pads_missing_columns() {
+        let lines = parse_delimited_lines("\n  \nonly\n\n", &fields(&["a", "b", "c"]), None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1["a"], "only");
+        assert_eq!(lines[0].1["b"], "");
+        assert_eq!(lines[0].1["c"], "");
+
+        let lines = parse_delimited_lines("a:b\n", &fields(&["x", "y", "z"]), Some(":"));
+        assert_eq!(lines[0].1["z"], "");
+    }
+
+    #[test]
+    fn display_text_defaults_to_raw_line_without_format_and_json_for_json_items() {
+        let fields_plugin: Plugin = serde_json::from_value(json!({
+            "name": "text",
+            "prefix": "t ",
+            "picker": "true",
+            "fields": ["pid", "command"]
+        }))
+        .unwrap();
+        assert!(fields_plugin.format.is_none());
+        assert_eq!(
+            fields_plugin
+                .display_text(&item(), Some("1234\t/usr/bin/firefox"), false)
+                .unwrap(),
+            "1234 /usr/bin/firefox"
+        );
+        assert_eq!(
+            fields_plugin
+                .display_text(&item(), Some("1234 x"), true)
+                .unwrap(),
+            serde_json::to_string(&item()).unwrap()
+        );
+
+        let json_plugin: Plugin = serde_json::from_value(json!({
+            "name": "json",
+            "prefix": "j ",
+            "picker": "true"
+        }))
+        .unwrap();
+        assert_eq!(
+            json_plugin.display_text(&item(), None, false).unwrap(),
+            serde_json::to_string(&item()).unwrap()
+        );
+
+        let formatted_plugin: Plugin = serde_json::from_value(json!({
+            "name": "json",
+            "prefix": "j ",
+            "picker": "true",
+            "format": "{name}"
+        }))
+        .unwrap();
+        assert_eq!(
+            formatted_plugin
+                .display_text(&item(), Some("raw"), false)
+                .unwrap(),
+            "alice"
+        );
     }
 }

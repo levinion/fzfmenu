@@ -5,7 +5,7 @@ fzfmenu is a task runner powered by [fzf](https://github.com/junegunn/fzf). Plug
 ![](assets/fzfmenu.png)
 
 
-## Build
+## Build / Install
 
 With Rust and Cargo installed:
 
@@ -15,10 +15,17 @@ cd fzfmenu
 make
 ```
 
-An AUR package is also available for Arch Linux:
+Homebrew:
 
 ```shell
-$AUR_HELPER -S fzfmenu
+brew tap levinion/fzfmenu https://github.com/levinion/fzfmenu && brew install fzfmenu
+```
+
+AUR (Arch Linux), either the prebuilt binary or the latest source:
+
+```shell
+$AUR_HELPER -S fzfmenu-bin
+$AUR_HELPER -S fzfmenu-git
 ```
 
 ## Usage
@@ -51,7 +58,7 @@ foot -e fzfmenu
 
 ## Configuration
 
-This Linux example lists running processes and lets you terminate one. It uses `pgrep` and `ps` from procps, plus `jq` to create and read JSON.
+This Linux example lists running processes and lets you terminate one. It uses `pgrep` and `ps` from procps; `fields` splits each `pgrep` line into a PID and the rest of the command line, so no `jq` is needed.
 
 Save this as `~/.config/fzfmenu/config.toml`:
 
@@ -60,7 +67,8 @@ Save this as `~/.config/fzfmenu/config.toml`:
 name = "killer"
 description = "Find and terminate running processes."
 prefix = "kl "
-picker = '''pgrep -fa -- "${FZFMENU_QUERY:-.}" | jq -Rsc '[splits("\n") | select(length > 0) | capture("^(?<pid>[0-9]+) +(?<command>.*)$") | .pid |= tonumber] | .[]' '''
+picker = 'pgrep -fa -- "${FZFMENU_QUERY:-.}" || true'
+fields = ["pid", "command"]
 format = "{pid}  {command}"
 preview = "ps -p {pid} -o pid,ppid,%cpu,%mem,args"
 runner = "kill -9 -- {pid}"
@@ -74,14 +82,27 @@ ctrl-y = { command = "kill -CONT -- {pid}", mode = "execute" }
 
 Run `fzfmenu` and type `kl firefox` to find Firefox processes. The menu shows their PIDs and commands; the preview shows details for the highlighted process. Press Enter to terminate it with SIGKILL, which stops it immediately without allowing cleanup.
 
+A single-column plugin needs no `format` at all; the raw line is shown as-is:
+
+```toml
+[[plugins]]
+name = "files"
+prefix = "f "
+picker = "fd -t f"
+fields = ["path"]
+runner = "xdg-open {path}"
+```
+
 ### Plugin options
 
 | Option | Required / default | Purpose |
 | --- | --- | --- |
 | `name` | Required | Unique plugin name, shown in the menu border. |
 | `prefix` | Required | Text that activates the plugin. `""` makes it the default plugin. |
-| `picker` | Required | Shell command that prints a JSON array of objects, or one JSON object per line (JSONL). |
-| `format` | Required | Display text built from JSON fields, such as `"{pid}  {command}"`. |
+| `picker` | Required | Shell command that prints plain-text lines (with `fields`), a JSON array of objects, or one JSON object per line (JSONL, without `fields`). |
+| `fields` | Optional | Field names for plain-text picker lines, such as `["pid", "command"]`. Must not be empty. Lines are split on runs of ASCII whitespace by default, with the last field taking the remainder. |
+| `delimiter` | Optional | Separator used with `fields` instead of whitespace, such as `"\t"` or `":"`. Splitting keeps the remainder in the last field. |
+| `format` | Optional | Display text built from fields, such as `"{pid}  {command}"`. Defaults to the raw picker line with `fields`, or the compact JSON object without. |
 | `description` | Optional | Description shown by `--list-plugins`. |
 | `runner` | Optional | Shell command run when an item is selected. `{field}` placeholders are substituted and POSIX-quoted. |
 | `preview` | Optional | Shell command that previews the highlighted item. Runs only when an item is highlighted. |
@@ -94,18 +115,16 @@ When several prefixes match, the longest one wins. In this example, `prefix = "k
 
 ### Picker output and display
 
-The picker converts `pgrep` output into objects like these:
+With `fields = ["pid", "command"]`, each non-blank picker line becomes an object whose values are strings. By default a line is split on runs of ASCII whitespace (space/tab): leading whitespace is dropped, the first fields take successive tokens and the last field takes the trimmed remainder, so values may themselves contain spaces:
 
-```json
-[
-  {"pid": 1234, "command": "/usr/bin/firefox"},
-  {"pid": 5678, "command": "/usr/bin/foot"}
-]
+```
+1234 /usr/bin/firefox --new-window
+5678 /usr/bin/foot
 ```
 
-With `format = "{pid}  {command}"`, the first row shows `kl 1234  /usr/bin/firefox`. Selecting it runs `kill -9 -- '1234'` for the runner and `ps -p '1234' ...` for the preview, with `{pid}` substituted from the whole first object.
+Set `delimiter = "\t"` or `delimiter = ":"` to split on a separator instead; the last field still keeps the remainder, and missing trailing columns become `""`. With `format = "{pid}  {command}"`, the first row shows `kl 1234  /usr/bin/firefox --new-window`; without `format` the raw line is shown. Selecting it runs `kill -9 -- '1234'` for the runner and `ps -p '1234' ...` for the preview, with `{pid}` substituted from the whole object.
 
-A picker writes a JSON array to stdout, or JSONL (one JSON object per line, blank lines ignored), and logs to stderr. Return `[]` when nothing matches. `format` replaces `{key}` with a top-level field's value. Fuzzy search uses the display text, including the plugin prefix.
+Without `fields`, a picker writes a JSON array to stdout, or JSONL (one JSON object per line, blank lines ignored), and logs to stderr. Return `[]` or nothing when nothing matches. `format` replaces `{key}` with a top-level field's value; without `format` the compact JSON object is shown. Fuzzy search uses the display text, including the plugin prefix.
 
 Strings appear as written; other values appear as JSON. Missing keys keep their placeholders, and replacements happen once. Tabs, line breaks and NUL characters are shown as spaces without changing the original object.
 
@@ -156,14 +175,7 @@ on_leave = ["change-header()"]
 
 Key bindings declared in `[plugins.keys]` are bound automatically when the plugin is entered and unbound when it is left, so they never leak into another plugin.
 
-Hook actions are passed to fzf verbatim. For item-dependent shell actions, use fzf placeholders such as `{}` and read the candidate envelope with `jq`, for example `'.item.command'`:
-
-```toml
-on_enter = ['''change-preview(printf '%s' {} | jq -r '.item.command')''', "show-preview"]
-on_leave = ["hide-preview"]
-```
-
-For item-dependent text, use a shell action such as `transform-header(printf '%s' {} | jq -r '.item.command')`, which prints the desired header. Each list entry contains one action.
+Hook actions are passed to fzf verbatim. Native `transform-*` actions that need the selected candidate should read field `{1}` (the candidate envelope JSON, since rows are tab-delimited) with `jq`, rather than `{}`. Each list entry contains one action.
 
 For actions generated by a script, use `on_enter_script`, `on_reload_script` or `on_leave_script`. The script prints one action per stdout line and can read `FZFMENU_QUERY`. It must exit successfully and output valid UTF-8; failed scripts do not apply partial actions. A leave script receives an empty query when the new prompt no longer matches that plugin's prefix.
 
