@@ -21,9 +21,10 @@ Homebrew:
 brew tap levinion/fzfmenu https://github.com/levinion/fzfmenu && brew install fzfmenu
 ```
 
-AUR (Arch Linux), either the prebuilt binary or the latest source:
+AUR (Arch Linux), the source release, the prebuilt binary, or the latest git version:
 
 ```shell
+$AUR_HELPER -S fzfmenu
 $AUR_HELPER -S fzfmenu-bin
 $AUR_HELPER -S fzfmenu-git
 ```

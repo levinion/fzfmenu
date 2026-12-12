@@ -42,23 +42,14 @@ jobs:
           git config --global user.name "levinion"
           git config --global user.email "levinnion@gmail.com"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_aur"
-          chmod 700 "$HOME/.ssh"
-          chmod 600 "$HOME/.ssh/id_aur"
-          cat > "$HOME/.ssh/known_hosts" <<'EOF'
-          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
-          EOF
-          cat > "$HOME/.ssh/config" <<'EOF'
-          Host aur.archlinux.org
-            HostName aur.archlinux.org
-            User aur
-            IdentityFile ~/.ssh/id_aur
-            IdentitiesOnly yes
-            StrictHostKeyChecking yes
-            UserKnownHostsFile ~/.ssh/known_hosts
-          EOF
-          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+          SSH_DIR="/tmp/aur-ssh"
+          rm -rf "$SSH_DIR"
+          install -d -m 700 "$SSH_DIR"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
+          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
       - name: Generate .SRCINFO
         if: steps.aur-key.outputs.configured == 'true'
         run: |

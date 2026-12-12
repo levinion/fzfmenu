@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +12,7 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -57,6 +59,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -73,6 +76,7 @@ jobs:
 
   sync-metadata:
     name: Sync Formula and PKGBUILD
+    if: github.event_name == 'push'
     needs: publish-release
     runs-on: ubuntu-latest
     steps:
@@ -91,6 +95,9 @@ jobs:
           export MACOS_ARM64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-macos-arm64.tar.gz.sha256")"
           export MACOS_X86_64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-macos-x86_64.tar.gz.sha256")"
           export LINUX_X86_64_SHA256="$(awk '{print $1}' "artifacts/fzfmenu-${VERSION}-linux-x86_64.tar.gz.sha256")"
+          SOURCE_TARBALL="/tmp/fzfmenu-${VERSION}.tar.gz"
+          curl -fsSL "https://github.com/levinion/fzfmenu/archive/refs/tags/v${VERSION}.tar.gz" -o "$SOURCE_TARBALL"
+          export SOURCE_SHA256="$(sha256sum "$SOURCE_TARBALL" | awk '{print $1}')"
           python3 - <<'PY'
           import os
           import re
@@ -135,12 +142,23 @@ jobs:
               pkgbuild,
           )
           pkgbuild_path.write_text(pkgbuild)
+
+          source_pkgbuild_path = Path("packaging/aur/fzfmenu/PKGBUILD")
+          source_pkgbuild = source_pkgbuild_path.read_text()
+          source_pkgbuild = re.sub(r"^pkgver=[^\n]+", f"pkgver={version}", source_pkgbuild, count=1, flags=re.M)
+          source_pkgbuild = re.sub(r"^pkgrel=[^\n]+", "pkgrel=1", source_pkgbuild, count=1, flags=re.M)
+          source_pkgbuild = re.sub(
+              r"sha256sums=\('[^']+'\)",
+              f"sha256sums=('{os.environ['SOURCE_SHA256']}')",
+              source_pkgbuild,
+          )
+          source_pkgbuild_path.write_text(source_pkgbuild)
           PY
       - name: Commit and push to main
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/fzfmenu.rb packaging/aur/fzfmenu-bin/PKGBUILD
+          git add Formula/fzfmenu.rb packaging/aur/fzfmenu-bin/PKGBUILD packaging/aur/fzfmenu/PKGBUILD
           if git diff --cached --quiet; then
             echo "Metadata already up to date."
             exit 0
@@ -148,8 +166,9 @@ jobs:
           git commit -m "chore: release ${GITHUB_REF_NAME} [skip ci]"
           git push origin main
 
-  publish-aur-bin:
-    name: Publish AUR fzfmenu-bin
+  publish-aur:
+    name: Publish AUR fzfmenu and fzfmenu-bin
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.sync-metadata.result == 'success')
     needs: sync-metadata
     runs-on: ubuntu-latest
     container: archlinux:base-devel
@@ -181,44 +200,42 @@ jobs:
           git config --global user.name "levinion"
           git config --global user.email "levinnion@gmail.com"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_aur"
-          chmod 700 "$HOME/.ssh"
-          chmod 600 "$HOME/.ssh/id_aur"
-          cat > "$HOME/.ssh/known_hosts" <<'EOF'
-          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
-          EOF
-          cat > "$HOME/.ssh/config" <<'EOF'
-          Host aur.archlinux.org
-            HostName aur.archlinux.org
-            User aur
-            IdentityFile ~/.ssh/id_aur
-            IdentitiesOnly yes
-            StrictHostKeyChecking yes
-            UserKnownHostsFile ~/.ssh/known_hosts
-          EOF
-          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+          SSH_DIR="/tmp/aur-ssh"
+          rm -rf "$SSH_DIR"
+          install -d -m 700 "$SSH_DIR"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
+          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
       - name: Generate .SRCINFO
         if: steps.aur-key.outputs.configured == 'true'
         run: |
           id builder >/dev/null 2>&1 || useradd -m builder
-          workdir="$(mktemp -d)"
-          cp packaging/aur/fzfmenu-bin/PKGBUILD "$workdir/"
-          chown -R builder:builder "$workdir"
-          su builder -s /bin/bash -c "cd '$workdir' && makepkg --printsrcinfo > .SRCINFO"
-          cp "$workdir/.SRCINFO" packaging/aur/fzfmenu-bin/.SRCINFO
+          for pkg in fzfmenu fzfmenu-bin; do
+            workdir="$(mktemp -d)"
+            cp "packaging/aur/${pkg}/PKGBUILD" "$workdir/"
+            chown -R builder:builder "$workdir"
+            su builder -s /bin/bash -c "cd '$workdir' && makepkg --printsrcinfo > .SRCINFO"
+            cp "$workdir/.SRCINFO" "packaging/aur/${pkg}/.SRCINFO"
+          done
       - name: Push to AUR
         if: steps.aur-key.outputs.configured == 'true'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          aur_dir="$(mktemp -d)/fzfmenu-bin"
-          git clone ssh://aur@aur.archlinux.org/fzfmenu-bin.git "$aur_dir"
-          cp packaging/aur/fzfmenu-bin/PKGBUILD packaging/aur/fzfmenu-bin/.SRCINFO "$aur_dir/"
-          cd "$aur_dir"
-          git add PKGBUILD .SRCINFO
-          if git diff --cached --quiet; then
-            echo "AUR package already up to date."
-            exit 0
-          fi
-          git commit -m "Update to ${VERSION}"
-          git push origin HEAD:master
+          VERSION="$(grep '^pkgver=' packaging/aur/fzfmenu-bin/PKGBUILD | cut -d= -f2)"
+          for pkg in fzfmenu fzfmenu-bin; do
+            aur_dir="$(mktemp -d)/${pkg}"
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$aur_dir"
+            cp "packaging/aur/${pkg}/PKGBUILD" "packaging/aur/${pkg}/.SRCINFO" "$aur_dir/"
+            cd "$aur_dir"
+            git config user.name "levinion"
+            git config user.email "levinnion@gmail.com"
+            git add PKGBUILD .SRCINFO
+            if git diff --cached --quiet; then
+              echo "AUR package ${pkg} already up to date."
+            else
+              git commit -m "chore: release v${VERSION}"
+              git push origin HEAD:master
+            fi
+            cd /
+          done
