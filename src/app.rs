@@ -12,12 +12,9 @@ use anyhow::{Context, Result, ensure};
 use vipera::Vipera;
 
 use crate::{
-    api::{
-        call_actions, change_border_label, helper_command, prepare_actions, reload,
-        with_candidate_file,
-    },
+    api::{call_actions, change_border_label, reload, with_candidate_file},
     candidate::Candidate,
-    plugin::Plugin,
+    plugin::{KeyMode, Plugin},
 };
 
 #[derive(serde::Deserialize)]
@@ -61,11 +58,17 @@ impl Drop for StateFileGuard {
 
 impl App {
     pub fn new(config: Option<PathBuf>) -> Result<Self> {
-        let explicit = config.or_else(|| {
-            std::env::var_os("FZFMENU_CONFIG_PATH")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
+        let explicit = config
+            .or_else(|| {
+                env::var_os("FZFMENU_CONFIG")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                env::var_os("FZFMENU_CONFIG_PATH")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
         let vipera = match explicit {
             Some(path) => Vipera::new().set_config_file(path),
             None => Vipera::new()
@@ -90,28 +93,32 @@ impl App {
 
     pub fn run(self, mut args: Vec<String>, debug: bool) -> Result<ExitCode> {
         let state_file = StateFileGuard::create()?;
-        let helper = helper_command(&self.config, debug)?;
+        let exe = env::current_exe()?;
         args.extend(
             [
                 "--delimiter=\\t",
                 "--with-nth=2..",
                 "--with-shell=sh -c",
                 "--bind",
-                &format!("start,change:transform({helper} _controller)"),
+                r#"start,change:transform("$FZFMENU_EXE" _controller)"#,
                 "--bind",
                 &format!(
                     "enter:become({})",
-                    with_candidate_file(&format!("{helper} _runner --cleanup"), true)
+                    with_candidate_file(r#""$FZFMENU_EXE" _runner --cleanup"#, true)
                 ),
             ]
             .map(|s| s.to_owned()),
         );
-        let status = Command::new("fzf")
-            .args(args)
+        let mut fzf = Command::new("fzf");
+        fzf.args(args)
             .env("FZF_DEFAULT_COMMAND", ":")
-            .env("FZFMENU_STATE_FILE", state_file.path())
-            .status()
-            .context("cannot start fzf")?;
+            .env("FZFMENU_EXE", &exe)
+            .env("FZFMENU_CONFIG", &self.config)
+            .env("FZFMENU_STATE_FILE", state_file.path());
+        if debug {
+            fzf.env("FZFMENU_DEBUG", "1");
+        }
+        let status = fzf.status().context("cannot start fzf")?;
         let code = status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
@@ -126,30 +133,66 @@ impl App {
     }
 
     pub fn run_runner(self, candidates: Vec<Candidate>) -> Result<()> {
-        let Some(first) = candidates.first() else {
+        if candidates.is_empty() {
             return Ok(());
-        };
+        }
+        let plugin = self.plugin_for(&candidates)?;
+        if let Some(command) = &plugin.runner {
+            for candidate in &candidates {
+                plugin.run_template(command, candidate, plugin.background)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_preview(self, candidates: Vec<Candidate>) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let plugin = self.plugin_for(&candidates)?;
+        plugin.run_preview(&candidates[0])
+    }
+
+    pub fn run_key(
+        self,
+        key: &str,
+        candidates: Vec<Candidate>,
+        selected: Option<&Path>,
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let plugin = self.plugin_for(&candidates)?;
+        let mode = plugin.run_key(key, &candidates[0])?;
+        if mode == Some(KeyMode::Become)
+            && let Some(path) = selected
+        {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("cannot remove fzf candidate file");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plugin_for(&self, candidates: &[Candidate]) -> Result<&Plugin> {
+        let first = candidates.first().context("no candidates selected")?;
         ensure!(
             candidates
                 .iter()
                 .all(|candidate| candidate.plugin == first.plugin),
             "selected candidates belong to different plugins"
         );
-        let plugin = self
-            .plugins
+        self.plugins
             .iter()
             .find(|plugin| plugin.name == first.plugin)
-            .with_context(|| format!("unknown candidate plugin {:?}", first.plugin))?;
-        if let Some(command) = &plugin.runner {
-            for candidate in candidates {
-                Plugin::run_command(command, Some(&candidate.item), plugin.background)?;
-            }
-        }
-        Ok(())
+            .with_context(|| format!("unknown candidate plugin {:?}", first.plugin))
     }
 
-    pub fn run_controller(self, query: &str, state_file: Option<&Path>, debug: bool) -> Result<()> {
-        let helper = helper_command(&self.config, debug)?;
+    pub fn run_controller(self, query: &str, state_file: Option<&Path>) -> Result<()> {
         let previous_name = state_file
             .and_then(|path| fs::read_to_string(path).ok())
             .map(|contents| contents.trim().to_owned())
@@ -178,13 +221,13 @@ impl App {
                 .with_context(|| format!("cannot write state file {path:?}"))?;
         }
 
-        let mut actions = prepare_actions(plugin_actions, &helper);
+        let mut actions = plugin_actions;
         if refresh {
             actions.push(change_border_label(plugin.map_or_else(
                 || "".to_owned(),
                 |plugin| format!(" {} ", plugin.name),
             )));
-            actions.push(reload(&helper));
+            actions.push(reload());
         }
         if !actions.is_empty() {
             call_actions(actions);
@@ -202,9 +245,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{collections::BTreeMap, fs, path::PathBuf};
 
     use super::{App, Plugin};
+    use crate::{candidate::Candidate, plugin::KeyAction};
 
     fn plugin(name: &str, prefix: &str) -> Plugin {
         serde_json::from_value(serde_json::json!({
@@ -269,28 +313,81 @@ mod tests {
         };
 
         // None -> pluginA (state file does not exist yet)
-        make_app()
-            .run_controller("a query", Some(&state), false)
-            .unwrap();
+        make_app().run_controller("a query", Some(&state)).unwrap();
         assert_eq!(fs::read_to_string(&state).unwrap(), "pluginA");
         // pluginA -> pluginB
-        make_app()
-            .run_controller("b query", Some(&state), false)
-            .unwrap();
+        make_app().run_controller("b query", Some(&state)).unwrap();
         assert_eq!(fs::read_to_string(&state).unwrap(), "pluginB");
         // pluginB -> None
-        make_app()
-            .run_controller("zzz", Some(&state), false)
-            .unwrap();
+        make_app().run_controller("zzz", Some(&state)).unwrap();
         assert_eq!(fs::read_to_string(&state).unwrap(), "");
         // None -> None: no further hook activity
-        make_app()
-            .run_controller("zzz", Some(&state), false)
-            .unwrap();
+        make_app().run_controller("zzz", Some(&state)).unwrap();
 
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
             "enterpluginA\nreloadpluginA\nleavepluginA\nenterpluginB\nreloadpluginB\nleavepluginB\n"
         );
+    }
+
+    fn candidate(plugin: &str, item: serde_json::Value) -> Candidate {
+        Candidate {
+            plugin: plugin.to_owned(),
+            item: item.as_object().unwrap().clone(),
+        }
+    }
+
+    #[test]
+    fn run_preview_renders_template_for_selected_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("preview.out");
+        let mut plugin = plugin("json", "j ");
+        plugin.preview = Some(format!("printf '%s' {{name}} > '{}'", log.display()));
+        let app = app(vec![plugin], PathBuf::from("config.toml"));
+        app.run_preview(vec![candidate(
+            "json",
+            serde_json::json!({"name": "alice"}),
+        )])
+        .unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "alice");
+    }
+
+    #[test]
+    fn run_key_renders_template_for_selected_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("key.out");
+        let mut plugin = plugin("json", "j ");
+        plugin.keys = BTreeMap::from([(
+            "ctrl-y".to_owned(),
+            KeyAction::Command(format!("printf '%s' {{name}} > '{}'", log.display())),
+        )]);
+        let app = app(vec![plugin], PathBuf::from("config.toml"));
+        app.run_key(
+            "ctrl-y",
+            vec![candidate("json", serde_json::json!({"name": "alice"}))],
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "alice");
+    }
+
+    #[test]
+    fn empty_candidates_short_circuit_preview_runner_and_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("ran.out");
+        let rebuild = || {
+            let mut plugin = plugin("json", "j ");
+            plugin.preview = Some(format!("printf ran > '{}'", log.display()));
+            plugin.runner = Some(format!("printf ran > '{}'", log.display()));
+            plugin.keys = BTreeMap::from([(
+                "ctrl-y".to_owned(),
+                KeyAction::Command(format!("printf ran > '{}'", log.display())),
+            )]);
+            app(vec![plugin], PathBuf::from("config.toml"))
+        };
+        rebuild().run_preview(vec![]).unwrap();
+        rebuild().run_runner(vec![]).unwrap();
+        rebuild().run_key("ctrl-y", vec![], None).unwrap();
+        assert!(!log.exists());
     }
 }

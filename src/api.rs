@@ -1,8 +1,4 @@
-use std::path::Path;
-
-use anyhow::{Context, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use shell_quote::Sh;
+use crate::plugin::{KeyAction, KeyMode};
 
 pub fn call_actions(actions: impl IntoIterator<Item = String>) {
     println!(
@@ -15,93 +11,12 @@ pub fn call_actions(actions: impl IntoIterator<Item = String>) {
     );
 }
 
-/// Whether `inner` (the text between `{` and `}`) matches fzf's placeholder
-/// syntax, e.g. `q`, `1`, `+1`, `f1`, `+f1`, `n`, `+n` or `fzf:query`.
-fn is_placeholder(inner: &str) -> bool {
-    // fzf:{query,action,prompt}
-    if matches!(inner, "fzf:query" | "fzf:action" | "fzf:prompt") {
-        return true;
-    }
-    // q, optionally followed by `:` and a range such as `1`, `s1` or `1,3`.
-    if inner == "q" {
-        return true;
-    }
-    if let Some(range) = inner.strip_prefix("q:") {
-        let range = range.strip_prefix('s').unwrap_or(range);
-        return !range.is_empty()
-            && range
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b'-'));
-    }
-    // [+*sfr]*[0-9,.-]* (this also matches the empty placeholder)
-    let bytes = inner.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && matches!(bytes[index], b'+' | b'*' | b's' | b'f' | b'r') {
-        index += 1;
-    }
-    while index < bytes.len()
-        && (bytes[index].is_ascii_digit() || matches!(bytes[index], b',' | b'.' | b'-'))
-    {
-        index += 1;
-    }
-    if index == bytes.len() {
-        return true;
-    }
-    // [+*]?f?n?f?
-    let mut rest = inner;
-    if let Some(stripped) = rest.strip_prefix('+').or_else(|| rest.strip_prefix('*')) {
-        rest = stripped;
-    }
-    if let Some(stripped) = rest.strip_prefix('f') {
-        rest = stripped;
-    }
-    if let Some(stripped) = rest.strip_prefix('n') {
-        rest = stripped;
-    }
-    if let Some(stripped) = rest.strip_prefix('f') {
-        rest = stripped;
-    }
-    rest.is_empty()
+pub fn reload() -> String {
+    r#"reload("$FZFMENU_EXE" _picker)"#.to_owned()
 }
 
-fn escape_placeholders(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut escaped = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'{'
-            && let Some(end) = bytes[index + 1..]
-                .iter()
-                .position(|&b| b == b'}')
-                .map(|end| index + 1 + end)
-            && is_placeholder(&text[index + 1..end])
-        {
-            escaped.push('\\');
-            escaped.push_str(&text[index..=end]);
-            index = end + 1;
-            continue;
-        }
-        let character = text[index..].chars().next().unwrap();
-        escaped.push(character);
-        index += character.len_utf8();
-    }
-    escaped
-}
-
-pub fn helper_command(config: &Path, debug: bool) -> Result<String> {
-    let exe = std::env::current_exe()?;
-    let quote = |path: &Path| {
-        let quoted =
-            String::from_utf8(Sh::quote_vec(path)).context("invalid UTF-8 command path")?;
-        // Shell quoting does not prevent fzf from expanding placeholders in paths.
-        Ok::<_, anyhow::Error>(escape_placeholders(&quoted))
-    };
-    Ok(format!(
-        "{} --config {}{}",
-        quote(&exe)?,
-        quote(config)?,
-        if debug { " --debug" } else { "" },
-    ))
+pub fn change_border_label(label: impl AsRef<str>) -> String {
+    format!("change-border-label({})", label.as_ref())
 }
 
 pub fn with_candidate_file(command: &str, multiple: bool) -> String {
@@ -117,199 +32,101 @@ pub fn with_candidate_file(command: &str, multiple: bool) -> String {
     )
 }
 
-pub fn reload(helper: &str) -> String {
-    format!("reload({helper} _picker)")
-}
-
-pub fn change_border_label(label: impl AsRef<str>) -> String {
-    format!("change-border-label({})", label.as_ref())
-}
-
-pub fn prepare_actions(actions: Vec<String>, helper: &str) -> Vec<String> {
-    actions
-        .into_iter()
-        .map(|source| rewrite_action(&source, helper))
-        .collect()
-}
-
-fn rewrite_action(source: &str, helper: &str) -> String {
-    let Some(index) = source.find(|c: char| !c.is_ascii_lowercase() && c != '-') else {
-        return source.to_owned();
-    };
-    let (name, argument) = source.split_at(index);
-    if name == "bind" {
-        return rewrite_bind(argument, helper).unwrap_or_else(|| source.to_owned());
-    }
-    let command = match argument.as_bytes()[0] {
-        b':' => Some(&argument[1..]),
-        b'(' => argument[1..].strip_suffix(')'),
-        b'[' => argument[1..].strip_suffix(']'),
-        b'{' => argument[1..].strip_suffix('}'),
-        b'<' => argument[1..].strip_suffix('>'),
-        delimiter @ (b'~' | b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b';' | b'/'
-        | b'|') => argument[1..].strip_suffix(delimiter as char),
-        _ => None,
-    };
-    let Some(command) = command else {
-        return source.to_owned();
-    };
-    let shell = matches!(
-        name,
-        "execute"
-            | "execute-silent"
-            | "become"
-            | "reload"
-            | "reload-sync"
-            | "preview"
-            | "change-preview"
-            | "transform"
-    ) || name.starts_with("transform-")
-        || name.starts_with("bg-transform");
-    if !shell || command.is_empty() {
-        return source.to_owned();
-    }
-    // Encoding keeps arbitrary shell syntax out of fzf's action and placeholder parsers.
-    let command = STANDARD.encode(command);
-    // {q} lets fzf run commands even without a highlighted item.
+pub fn preview_action() -> String {
     format!(
-        "{name}(: {{q}}; {})",
-        with_candidate_file(&format!("{helper} _runner --command {command}"), false)
+        "change-preview({})",
+        with_candidate_file(r#""$FZFMENU_EXE" _preview"#, false)
     )
 }
 
-fn rewrite_bind(argument: &str, helper: &str) -> Option<String> {
-    let inner = argument.strip_prefix('(')?.strip_suffix(')')?;
-    let bindings = split_top_level(inner, ',')
-        .iter()
-        .map(|binding| {
-            let Some((key, chain)) = binding.split_once(':') else {
-                return (*binding).to_owned();
-            };
-            let rewritten = split_top_level(chain, '+')
-                .iter()
-                .map(|action| rewrite_action(action, helper))
-                .collect::<Vec<_>>()
-                .join("+");
-            format!("{key}:{rewritten}")
-        })
+pub fn bind_keys<'a>(keys: impl IntoIterator<Item = (&'a str, &'a KeyAction)>) -> String {
+    let bindings = keys
+        .into_iter()
+        .map(|(key, action)| format!("{key}:{}", key_action(key, action.mode())))
         .collect::<Vec<_>>();
-    Some(format!("bind({})", bindings.join(",")))
+    if bindings.is_empty() {
+        String::new()
+    } else {
+        format!("bind({})", bindings.join(","))
+    }
 }
 
-fn split_top_level(text: &str, separator: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (index, character) in text.char_indices() {
-        if character == separator && depth == 0 {
-            parts.push(&text[start..index]);
-            start = index + character.len_utf8();
-            continue;
-        }
-        match character {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+pub fn unbind_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!("unbind({})", keys.join(","))
     }
-    parts.push(&text[start..]);
-    parts
+}
+
+fn key_action(key: &str, mode: KeyMode) -> String {
+    let command = with_candidate_file(&format!(r#""$FZFMENU_EXE" _key {key}"#), false);
+    match mode {
+        KeyMode::Silent => format!("execute-silent({command})"),
+        KeyMode::Execute => format!("execute({command})"),
+        KeyMode::Become => format!("become({command})"),
+        KeyMode::Reload => format!("reload({command})"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use crate::plugin::{KeyAction, KeyMode};
 
-    use base64::{Engine, engine::general_purpose::STANDARD};
-
-    use super::{escape_placeholders, helper_command, prepare_actions};
-
-    const HELPER: &str = "/bin/fzfmenu --config /tmp/config.toml";
+    use super::{bind_keys, preview_action, reload, unbind_keys};
 
     #[test]
-    fn escapes_only_fzf_placeholders() {
-        assert_eq!(
-            escape_placeholders(
-                "/tmp/{q}/{1}/{+1}/{f1}/{+f1}/{n}/{+n}/{fzf:query}/{name}/{foo}/{}"
+    fn reload_uses_exe_from_environment() {
+        assert_eq!(reload(), r#"reload("$FZFMENU_EXE" _picker)"#);
+    }
+
+    #[test]
+    fn preview_action_uses_internal_preview_subcommand() {
+        let action = preview_action();
+        assert!(action.starts_with("change-preview("), "{action}");
+        assert!(action.contains(r#""$FZFMENU_EXE" _preview"#), "{action}");
+        assert!(action.contains("{f1}"), "{action}");
+        assert!(action.ends_with(')'), "{action}");
+    }
+
+    #[test]
+    fn bind_keys_generates_mode_specific_actions() {
+        let keys = [
+            ("ctrl-y", KeyAction::Command("echo hi".to_owned())),
+            (
+                "ctrl-d",
+                KeyAction::Detailed {
+                    command: "echo bye".to_owned(),
+                    mode: KeyMode::Become,
+                    background: true,
+                },
             ),
-            "/tmp/\\{q}/\\{1}/\\{+1}/\\{f1}/\\{+f1}/\\{n}/\\{+n}/\\{fzf:query}/{name}/{foo}/\\{}"
-        );
-        assert_eq!(
-            escape_placeholders("/{q:1}/{q:s1,3}"),
-            "/\\{q:1}/\\{q:s1,3}"
-        );
-        assert_eq!(escape_placeholders("/plain/path"), "/plain/path");
-        assert_eq!(escape_placeholders("/unclosed/{q"), "/unclosed/{q");
-    }
-
-    #[test]
-    fn helper_command_escapes_spaces_and_placeholders_in_paths() {
-        let config = PathBuf::from("/tmp/fzfmenu test/{1}/{q}/config.toml");
-        let command = helper_command(&config, false).unwrap();
-        assert!(command.contains("tmp/fzfmenu"), "{command}");
-        assert!(command.contains("test/"), "{command}");
-        assert!(command.contains(r"\{1}"), "{command}");
-        assert!(command.contains(r"\{q}"), "{command}");
-        assert!(!command.contains(" {1}"), "{command}");
-        assert!(!command.contains("/{q}/"), "{command}");
-    }
-
-    #[test]
-    fn prepare_actions_rewrites_shell_actions_with_supported_delimiters() {
-        for source in ["execute(echo hi)", "execute[echo hi]", "execute:echo hi"] {
-            let prepared = prepare_actions(vec![source.to_owned()], HELPER);
-            assert_eq!(prepared.len(), 1);
-            assert!(
-                prepared[0].starts_with("execute(: {q}; "),
-                "{}",
-                prepared[0]
-            );
-            assert!(
-                prepared[0].contains("_runner --command ZWNobyBoaQ=="),
-                "{}",
-                prepared[0]
-            );
-        }
-    }
-
-    #[test]
-    fn prepare_actions_passes_non_shell_actions_through() {
-        let actions = vec![
-            "abort".to_owned(),
-            "change-header(hello)".to_owned(),
-            "toggle-preview".to_owned(),
+            (
+                "ctrl-r",
+                KeyAction::Detailed {
+                    command: "echo reload".to_owned(),
+                    mode: KeyMode::Reload,
+                    background: false,
+                },
+            ),
         ];
-        assert_eq!(prepare_actions(actions.clone(), HELPER), actions);
+        let bound = bind_keys(keys.iter().map(|(key, action)| (*key, action)));
+        assert!(bound.starts_with("bind(ctrl-y:execute-silent("), "{bound}");
+        assert!(bound.contains(r#""$FZFMENU_EXE" _key ctrl-y"#), "{bound}");
+        assert!(bound.contains("),ctrl-d:become("), "{bound}");
+        assert!(bound.contains(r#""$FZFMENU_EXE" _key ctrl-d"#), "{bound}");
+        assert!(bound.contains("),ctrl-r:reload("), "{bound}");
+        assert!(bound.ends_with("\"))"), "{bound}");
     }
 
     #[test]
-    fn prepare_actions_rewrites_bind_nested_shell_actions() {
-        let prepared = prepare_actions(
-            vec!["bind(ctrl-y:execute(echo $FZFMENU_ITEM))".to_owned()],
-            HELPER,
+    fn unbind_keys_generates_unbind_action() {
+        assert_eq!(
+            unbind_keys(["ctrl-y", "ctrl-d"].into_iter()),
+            "unbind(ctrl-y,ctrl-d)"
         );
-        let encoded = STANDARD.encode("echo $FZFMENU_ITEM");
-        let action = &prepared[0];
-        assert!(
-            action.starts_with("bind(ctrl-y:execute(: {q}; "),
-            "{action}"
-        );
-        assert!(action.contains(&encoded), "{action}");
-        assert!(action.ends_with("\"))"), "{action}");
-    }
-
-    #[test]
-    fn prepare_actions_rewrites_bind_chains_and_multiple_bindings() {
-        let prepared = prepare_actions(
-            vec!["bind(ctrl-y:execute(echo hi)+abort,ctrl-r:reload(echo hi))".to_owned()],
-            HELPER,
-        );
-        let action = &prepared[0];
-        assert!(
-            action.starts_with("bind(ctrl-y:execute(: {q}; "),
-            "{action}"
-        );
-        assert!(action.contains("+abort,ctrl-r:reload(: {q}; "), "{action}");
-        assert!(action.ends_with("\"))"), "{action}");
+        assert_eq!(bind_keys([]), "");
+        assert_eq!(unbind_keys([]), "");
     }
 }

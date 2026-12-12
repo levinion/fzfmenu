@@ -60,12 +60,16 @@ Save this as `~/.config/fzfmenu/config.toml`:
 name = "killer"
 description = "Find and terminate running processes."
 prefix = "kl "
-picker = '''pgrep -fa -- "${FZFMENU_QUERY:-.}" | jq -Rsc '[splits("\n") | select(length > 0) | capture("^(?<pid>[0-9]+) +(?<command>.*)$") | .pid |= tonumber]' '''
+picker = '''pgrep -fa -- "${FZFMENU_QUERY:-.}" | jq -Rsc '[splits("\n") | select(length > 0) | capture("^(?<pid>[0-9]+) +(?<command>.*)$") | .pid |= tonumber] | .[]' '''
 format = "{pid}  {command}"
-preview = '''[ -z "$FZFMENU_ITEM" ] || ps -p "$(printf '%s' "$FZFMENU_ITEM" | jq -er '.pid')" -o pid,ppid,%cpu,%mem,args'''
-runner = '''kill -9 -- "$(printf '%s' "$FZFMENU_ITEM" | jq -er '.pid | select(type == "number" and . > 0 and . == floor)')"'''
+preview = "ps -p {pid} -o pid,ppid,%cpu,%mem,args"
+runner = "kill -9 -- {pid}"
 dynamic = true
 background = true
+
+[plugins.keys]
+ctrl-t = "kill -STOP -- {pid}"
+ctrl-y = { command = "kill -CONT -- {pid}", mode = "execute" }
 ```
 
 Run `fzfmenu` and type `kl firefox` to find Firefox processes. The menu shows their PIDs and commands; the preview shows details for the highlighted process. Press Enter to terminate it with SIGKILL, which stops it immediately without allowing cleanup.
@@ -76,11 +80,12 @@ Run `fzfmenu` and type `kl firefox` to find Firefox processes. The menu shows th
 | --- | --- | --- |
 | `name` | Required | Unique plugin name, shown in the menu border. |
 | `prefix` | Required | Text that activates the plugin. `""` makes it the default plugin. |
-| `picker` | Required | Shell command that prints a JSON array of objects. |
+| `picker` | Required | Shell command that prints a JSON array of objects, or one JSON object per line (JSONL). |
 | `format` | Required | Display text built from JSON fields, such as `"{pid}  {command}"`. |
 | `description` | Optional | Description shown by `--list-plugins`. |
-| `runner` | Optional | Shell command run when an item is selected. |
-| `preview` | Optional | Shell command that previews the highlighted item. |
+| `runner` | Optional | Shell command run when an item is selected. `{field}` placeholders are substituted and POSIX-quoted. |
+| `preview` | Optional | Shell command that previews the highlighted item. Runs only when an item is highlighted. |
+| `keys` | Optional | Key bindings under `[plugins.keys]`, bound while the plugin is active and unbound when it is left. A value is a plain command string (run silently) or a table with `command` and optional `mode` (`silent`, `execute`, `become` or `reload`) and `background`. |
 | `dynamic` | `false` | Re-run the picker when the query changes. Otherwise, fzf filters the existing candidates. |
 | `multiple` | `false` | Enable multi-select; the runner is called once per selected object. |
 | `background` | `false` | Run the runner detached in its own process group without waiting for it. |
@@ -98,9 +103,9 @@ The picker converts `pgrep` output into objects like these:
 ]
 ```
 
-With `format = "{pid}  {command}"`, the first row shows `kl 1234  /usr/bin/firefox`. Selecting it gives the runner the whole first object; `jq` extracts `1234`, and `kill` terminates that process.
+With `format = "{pid}  {command}"`, the first row shows `kl 1234  /usr/bin/firefox`. Selecting it runs `kill -9 -- '1234'` for the runner and `ps -p '1234' ...` for the preview, with `{pid}` substituted from the whole first object.
 
-A picker writes its JSON array to stdout and logs to stderr. Return `[]` when nothing matches. `format` replaces `{key}` with a top-level field's value. Fuzzy search uses the display text, including the plugin prefix.
+A picker writes a JSON array to stdout, or JSONL (one JSON object per line, blank lines ignored), and logs to stderr. Return `[]` when nothing matches. `format` replaces `{key}` with a top-level field's value. Fuzzy search uses the display text, including the plugin prefix.
 
 Strings appear as written; other values appear as JSON. Missing keys keep their placeholders, and replacements happen once. Tabs, line breaks and NUL characters are shown as spaces without changing the original object.
 
@@ -110,25 +115,27 @@ Items can have identical display text. fzfmenu keeps each item in a separate JSO
 
 `FZFMENU_QUERY` contains the query without the plugin prefix. When you type `kl firefox`, the picker receives `firefox`. The example uses `dynamic = true`, so it fetches matching processes again as you type. fzf also provides `FZF_QUERY`, containing the full prompt text: `kl firefox`.
 
-Runners receive the complete selected object in `FZFMENU_ITEM`. Previews and shell commands in hook actions receive the highlighted object through the same variable; it is empty when no item is highlighted. Read a field with `jq`:
+In `picker`, `preview`, `runner` and `keys` commands, `{field}` and `{nested.field}` placeholders are replaced with the selected object's field values, each POSIX single-quoted as one shell argument, and `{query}` is replaced with the current query without the plugin prefix, also quoted. Missing fields keep their placeholders. This makes commands like `runner = "kill -9 -- {pid}"` safe without manual quoting.
+
+As a fallback for complex cases, commands also receive the complete selected object in `FZFMENU_ITEM` and the query in `FZFMENU_QUERY`. Read a field with `jq` when quoting or nesting is not enough:
 
 ```shell
 printf '%s' "$FZFMENU_ITEM" | jq -r '.pid'
 ```
 
-The runner uses that PID rather than parsing the menu's display text. Changing `format` does not change the selected object.
+The runner uses that PID rather than parsing the menu's display text. Changing `format` does not change the selected object. When nothing is highlighted, preview, runner and key commands do not run at all.
 
-Picker, runner, preview and hook commands run with `sh -c`. Quote environment variables when using them in shell commands. Each object must fit within the operating system's environment-variable size limits.
+Picker, runner, preview and key commands run with `sh -c`. Quote environment variables when using them in shell commands. Each object must fit within the operating system's environment-variable size limits.
 
 ### Previews
 
-Previews read `FZFMENU_ITEM` just like runners. This command extracts the highlighted process's PID with `jq` and shows its CPU, memory and command line:
+Previews use the same `{field}` substitution as runners, so a preview can read any field in the highlighted object, including fields omitted from `format`, without extracting it with `jq` first:
 
 ```toml
-preview = '''[ -z "$FZFMENU_ITEM" ] || ps -p "$(printf '%s' "$FZFMENU_ITEM" | jq -er '.pid')" -o pid,ppid,%cpu,%mem,args'''
+preview = "ps -p {pid} -o pid,ppid,%cpu,%mem,args"
 ```
 
-Quote the extracted value to pass it as one shell argument. You can read any field in the object, including fields omitted from `format`. Changing `format` or enabling debug mode does not change the object.
+Changing `format` or enabling debug mode does not change the object. When no item is highlighted the preview command is not run, so no empty-input guard is needed.
 
 ### Hooks
 
@@ -147,14 +154,16 @@ on_enter = ["change-header(Enter sends SIGKILL to the selected process)"]
 on_leave = ["change-header()"]
 ```
 
-Shell commands in hook actions also read `FZFMENU_ITEM`. This is an alternative way to set a preview of the highlighted process's command:
+Key bindings declared in `[plugins.keys]` are bound automatically when the plugin is entered and unbound when it is left, so they never leak into another plugin.
+
+Hook actions are passed to fzf verbatim. For item-dependent shell actions, use fzf placeholders such as `{}` and read the candidate envelope with `jq`, for example `'.item.command'`:
 
 ```toml
-on_enter = ['''change-preview(printf '%s' "$FZFMENU_ITEM" | jq -r '.command')''', "show-preview"]
+on_enter = ['''change-preview(printf '%s' {} | jq -r '.item.command')''', "show-preview"]
 on_leave = ["hide-preview"]
 ```
 
-For item-dependent text, use a shell action such as `transform-header(printf '%s' "$FZFMENU_ITEM" | jq -r '.command')`, which prints the desired header. Each list entry contains one action.
+For item-dependent text, use a shell action such as `transform-header(printf '%s' {} | jq -r '.item.command')`, which prints the desired header. Each list entry contains one action.
 
 For actions generated by a script, use `on_enter_script`, `on_reload_script` or `on_leave_script`. The script prints one action per stdout line and can read `FZFMENU_QUERY`. It must exit successfully and output valid UTF-8; failed scripts do not apply partial actions. A leave script receives an empty query when the new prompt no longer matches that plugin's prefix.
 

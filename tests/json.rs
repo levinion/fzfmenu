@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -67,6 +66,9 @@ runner = '''printf '%s\n' "$FZFMENU_ITEM" >> "$TEST_ITEMS_OUT"'''
             .arg("--config")
             .arg(&self.config)
             .env_remove("FZFMENU_CONFIG_PATH")
+            .env_remove("FZFMENU_CONFIG")
+            .env_remove("FZFMENU_EXE")
+            .env_remove("FZFMENU_DEBUG")
             .env("FZF_QUERY", query)
             .env_remove("FZFMENU_STATE_FILE")
             .env("TEST_ITEMS", self.path("items.json"))
@@ -88,14 +90,25 @@ runner = '''printf '%s\n' "$FZFMENU_ITEM" >> "$TEST_ITEMS_OUT"'''
             .unwrap()
     }
 
-    fn shell(&self, script: &str, selection: &str) -> Command {
+    fn preview_command(&self, selection: &str) -> Command {
         fs::write(self.path("selected"), selection).unwrap();
         let mut command = self.command("j query");
+        command.arg("_preview").arg(self.path("selected"));
         command
-            .env_remove("FZF_QUERY")
-            .args(["_runner", "--command", &STANDARD.encode(script)])
-            .arg(self.path("selected"));
-        command
+    }
+
+    fn preview(&self, selection: &str) -> Output {
+        self.preview_command(selection).output().unwrap()
+    }
+
+    fn key(&self, key: &str, selection: &str) -> Output {
+        fs::write(self.path("selected"), selection).unwrap();
+        self.command("j query")
+            .arg("_key")
+            .arg(key)
+            .arg(self.path("selected"))
+            .output()
+            .unwrap()
     }
 
     fn controller(&self, query: &str, label: &str) -> Output {
@@ -155,18 +168,6 @@ fn wait_for_json_lines(path: &PathBuf, expected: usize) -> Vec<Value> {
         assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-fn prepared_command(actions: &str, action: &str) -> String {
-    let tail = actions.split_once(&format!("{action}(: {{q}};")).unwrap().1;
-    let encoded = tail
-        .split_once("_runner --command ")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap();
-    String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap()
 }
 
 #[test]
@@ -232,12 +233,10 @@ fn picker_rejects_invalid_output_and_failed_commands() {
     let fixture = Fixture::new();
     fixture.set_items(json!([]));
     assert_eq!(stdout(fixture.picker()), "");
-    for value in [json!({"name":"not array"}), json!([1])] {
-        fixture.set_items(value);
-        let output = fixture.picker();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-    }
+    fixture.set_items(json!([1]));
+    let output = fixture.picker();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
     fs::write(fixture.path("items.json"), "invalid JSON").unwrap();
     assert!(!fixture.picker().status.success());
     let config = fs::read_to_string(&fixture.config).unwrap();
@@ -338,11 +337,11 @@ fn previews_and_actions_receive_original_json_and_literal_shell_syntax() {
         let item = json!({"name":"same", "path":path, "title":title, "pid":42, "q":"data query", "1":"data field", "meta":{"nested":true}});
         fixture.set_items(json!([item.clone()]));
         let script =
-            r#"printf '%s\n' '{pid}' '{q}' '{1}' '{}' '${HOME}'; printf '%s\n' "$FZFMENU_ITEM""#;
+            r#"printf '%s\n' {pid} {q} {1} {title} {} ${HOME}; printf '%s\n' "$FZFMENU_ITEM""#;
         let config = fs::read_to_string(&fixture.config).unwrap();
         fs::write(&fixture.config, format!(r#"{config}
 preview = '''{script}'''
-on_enter = ['''transform-header(printf '%s' "$FZFMENU_ITEM" | jq -jr '.title')''', 'change-header({{title}})']
+on_enter = ['''transform-header(printf '%s' {{}} | jq -jr '.item.title')''', 'change-header({{title}})']
 "#)).unwrap();
         let mut picker = fixture.command("j query");
         if debug {
@@ -350,32 +349,30 @@ on_enter = ['''transform-header(printf '%s' "$FZFMENU_ITEM" | jq -jr '.title')''
         }
         let data = selection(&stdout(picker.arg("_picker").output().unwrap()));
         let actions = stdout(fixture.controller("j query", ""));
-        assert!(actions.contains("change-preview(: {q};"));
-        assert!(actions.contains("{f1}\n"));
-        assert!(actions.contains("change-header({title})"));
-        assert!(!actions.contains("FZFMENU_ITEM"));
-        assert_eq!(prepared_command(&actions, "change-preview"), script);
+        assert!(actions.contains("change-preview("), "{actions}");
+        assert!(actions.contains(r#""$FZFMENU_EXE" _preview"#), "{actions}");
+        assert!(actions.contains("{f1}\n"), "{actions}");
+        assert!(
+            actions.contains("transform-header(printf '%s' {} | jq -jr '.item.title')"),
+            "{actions}"
+        );
+        assert!(actions.contains("change-header({title})"), "{actions}");
+        assert!(!actions.contains("_runner --command"), "{actions}");
         fixture.set_items(json!([{"name":"same", "pid":99}]));
         stdout(fixture.picker());
+        let home = std::env::var("HOME").unwrap_or_default();
         let output = stdout(
             fixture
-                .shell(&prepared_command(&actions, "change-preview"), &data)
+                .preview_command(&data)
                 .env("TEST_SIDE_EFFECT", fixture.path("side-effect"))
+                .env("FZFMENU_ITEM", "stale data")
                 .output()
                 .unwrap(),
         );
         assert_eq!(
             output,
-            format!("{{pid}}\n{{q}}\n{{1}}\n{{}}\n${{HOME}}\n{item}\n")
+            format!("42\ndata query\ndata field\n{title}\n{{}}\n{home}\n{item}\n")
         );
-        let header = stdout(
-            fixture
-                .shell(&prepared_command(&actions, "transform-header"), &data)
-                .env("TEST_SIDE_EFFECT", fixture.path("side-effect"))
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(header, title);
         assert!(!fixture.path("side-effect").exists());
         for remove in [false, true] {
             if remove {
@@ -383,57 +380,35 @@ on_enter = ['''transform-header(printf '%s' "$FZFMENU_ITEM" | jq -jr '.title')''
             } else {
                 fs::write(&fixture.config, "invalid TOML [").unwrap();
             }
-            assert_eq!(
-                stdout(
-                    fixture
-                        .shell("printf '%s' \"$FZFMENU_ITEM\"", &data)
-                        .output()
-                        .unwrap()
-                ),
-                item.to_string()
-            );
+            assert!(!fixture.preview(&data).status.success());
+            assert_eq!(stdout(fixture.preview("\n")), "");
         }
         assert_eq!(
             stdout(
                 fixture
-                    .shell("printf '<%s>' \"$FZFMENU_ITEM\"", "\n")
+                    .preview_command("\n")
                     .env("FZFMENU_ITEM", "stale data")
                     .output()
                     .unwrap()
             ),
-            "<>"
+            ""
         );
     }
 }
 
 #[test]
-fn action_delimiters_preserve_shell_commands() {
+fn hook_actions_pass_through_verbatim() {
     let fixture = Fixture::new();
     let script = r#"printf '%s\n' '(literal) [literal] {1} {q} ~ ! @ # $ % ^ & * ; / | +'; printf '%s' "$FZFMENU_ITEM""#;
-    let delimiters = [
-        ("(", ")"),
-        ("[", "]"),
-        ("{", "}"),
-        ("<", ">"),
-        ("~", "~"),
-        ("!", "!"),
-        ("@", "@"),
-        ("#", "#"),
-        ("$", "$"),
-        ("%", "%"),
-        ("^", "^"),
-        ("&", "&"),
-        ("*", "*"),
-        (";", ";"),
-        ("/", "/"),
-        ("|", "|"),
-        (":", ""),
+    let actions = vec![
+        format!("execute-silent({script})"),
+        "execute[printf hi]".to_owned(),
+        "execute:printf hi".to_owned(),
+        "change-preview()".to_owned(),
+        "execute-silent()".to_owned(),
+        "transform-header(printf '%s' {})".to_owned(),
+        "bind(ctrl-y:execute(echo $FZFMENU_ITEM))".to_owned(),
     ];
-    let mut actions: Vec<_> = delimiters
-        .iter()
-        .map(|(a, b)| format!("execute-silent{a}{script}{b}"))
-        .collect();
-    actions.extend(["change-preview()".to_owned(), "execute-silent()".to_owned()]);
     let config = fs::read_to_string(&fixture.config).unwrap();
     fs::write(
         &fixture.config,
@@ -444,41 +419,82 @@ fn action_delimiters_preserve_shell_commands() {
     )
     .unwrap();
     let output = stdout(fixture.controller("j query", ""));
-    let commands: Vec<_> = output
-        .split("_runner --command ")
-        .skip(1)
-        .map(|tail| {
-            STANDARD
-                .decode(tail.split_whitespace().next().unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(commands.len(), delimiters.len());
-    assert!(commands.iter().all(|command| command == script.as_bytes()));
-    assert!(output.contains("+change-preview()+execute-silent()+"));
+    assert!(output.starts_with(&actions.join("+")), "{output}");
+    assert!(!output.contains("_runner"), "{output}");
 }
 
 #[test]
-fn shell_commands_allow_no_highlight_and_validate_transport_encoding() {
+fn empty_selection_short_circuits_preview_runner_and_key() {
     let fixture = Fixture::new();
-    let command = STANDARD.encode("printf '<%s>' \"$FZFMENU_ITEM\"");
-    let output = fixture
-        .command("j query")
-        .args(["_runner", "--command", &command])
-        .env_remove("FZF_QUERY")
-        .env("FZFMENU_ITEM", "stale inherited data")
-        .output()
-        .unwrap();
-    assert_eq!(stdout(output), "<>");
-    for encoded in ["not base64!".to_owned(), STANDARD.encode([0xff])] {
-        let output = fixture
-            .command("j query")
-            .args(["_runner", "--command", &encoded])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-    }
+    let config = fs::read_to_string(&fixture.config).unwrap();
+    fs::write(
+        &fixture.config,
+        format!(
+            "{config}\npreview = '''printf 'preview' >> \"$TEST_ITEMS_OUT\"'''\n[plugins.keys]\nctrl-y = '''printf 'key' >> \"$TEST_ITEMS_OUT\"'''\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(stdout(fixture.preview("\n")), "");
+    assert_eq!(stdout(fixture.runner("\n")), "");
+    assert_eq!(stdout(fixture.key("ctrl-y", "\n")), "");
+    assert!(!fixture.path("items.out").exists());
+    fs::write(&fixture.config, "invalid TOML [").unwrap();
+    assert_eq!(stdout(fixture.preview("\n")), "");
+    assert_eq!(stdout(fixture.runner("\n")), "");
+    assert_eq!(stdout(fixture.key("ctrl-y", "\n")), "");
+}
+
+#[test]
+fn picker_accepts_jsonl_items() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path("items.json"),
+        "{\"name\":\"one\",\"pid\":1}\n\n{\"name\":\"two\",\"pid\":2}\n",
+    )
+    .unwrap();
+    let rows = stdout(fixture.picker());
+    assert_eq!(rows.lines().count(), 2);
+    let candidates: Vec<Value> = selection(&rows)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(candidates[0]["item"]["pid"], 1);
+    assert_eq!(candidates[1]["item"]["pid"], 2);
+    stdout(fixture.runner(&selection(&rows)));
+    assert_eq!(
+        json_lines(fixture.path("items.out")),
+        vec![
+            json!({"name":"one", "pid":1}),
+            json!({"name":"two", "pid":2})
+        ]
+    );
+}
+
+#[test]
+fn keys_bind_on_enter_unbind_on_leave_and_run_from_key_subcommand() {
+    let fixture = Fixture::new();
+    let config = fs::read_to_string(&fixture.config).unwrap();
+    fs::write(
+        &fixture.config,
+        format!(
+            "{config}\n[plugins.keys]\nctrl-y = '''printf 'plain:%s\\n' \"$FZFMENU_ITEM\" >> \"$TEST_ITEMS_OUT\"'''\nctrl-d = {{ command = '''printf 'detailed:%s\\n' {{name}} >> \"$TEST_ITEMS_OUT\"''', mode = \"become\" }}\n"
+        ),
+    )
+    .unwrap();
+    let data = selection(&stdout(fixture.picker()));
+    let actions = stdout(fixture.controller("j query", ""));
+    assert!(actions.contains("bind(ctrl-d:become("), "{actions}");
+    assert!(actions.contains("_key ctrl-d"), "{actions}");
+    assert!(actions.contains("ctrl-y:execute-silent("), "{actions}");
+    assert!(actions.contains("_key ctrl-y"), "{actions}");
+    let leave = stdout(fixture.controller("no match", " json "));
+    assert!(leave.contains("unbind(ctrl-d,ctrl-y)"), "{leave}");
+    stdout(fixture.key("ctrl-y", &data));
+    stdout(fixture.key("ctrl-d", &data));
+    assert!(!fixture.path("selected").exists());
+    let contents = fs::read_to_string(fixture.path("items.out")).unwrap();
+    assert!(contents.contains("plain:"), "{contents}");
+    assert!(contents.contains("detailed:same"), "{contents}");
 }
 
 #[test]
@@ -498,7 +514,7 @@ sys.exit(int(os.environ['TEST_STATUS']))
         );
         fs::write(
             &fixture.config,
-            format!("{config}\nbackground = {background}\n"),
+            format!("{config}\nbackground = {background}\npreview = '''{command}'''\n"),
         )
         .unwrap();
         let data = selection(&stdout(fixture.picker()));
@@ -525,7 +541,7 @@ sys.exit(int(os.environ['TEST_STATUS']))
         }
         stdout(
             fixture
-                .shell(command, data.lines().next().unwrap())
+                .preview_command(data.lines().next().unwrap())
                 .env("TEST_RUNNER_SCRIPT", &script)
                 .env("TEST_STATUS", "0")
                 .output()
@@ -541,7 +557,10 @@ sys.exit(int(os.environ['TEST_STATUS']))
         assert_ne!(shell_record["pid"], shell_record["group"]);
     }
     let fixture = Fixture::new();
-    let failed = fixture.shell("exit 7", "").output().unwrap();
+    let data = selection(&stdout(fixture.picker()));
+    let config = fs::read_to_string(&fixture.config).unwrap();
+    fs::write(&fixture.config, format!("{config}\npreview = \"exit 7\"\n")).unwrap();
+    let failed = fixture.preview(&data);
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("candidate command exited"));
 }
@@ -724,6 +743,9 @@ set -eu
 [ "${{FZFMENU_CONFIG_PATH+x}}" != x ]
 [ "$FZF_DEFAULT_COMMAND" = : ]
 printf '%s' "${{TMPDIR-unset}}" > "$TEST_FZF_TMPDIR_OUT"
+printf '%s' "$FZFMENU_EXE" > "$TEST_EXE_OUT"
+printf '%s' "$FZFMENU_CONFIG" > "$TEST_CONFIG_OUT"
+printf '%s' "${{FZFMENU_DEBUG-unset}}" > "$TEST_DEBUG_OUT"
 printf '%s\n' "$@" > "$TEST_ARGS_OUT"
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --bind ]; then
@@ -771,6 +793,9 @@ exit {code}
             .env("TEST_ARGS_OUT", fixture.path("args.out"))
             .env("TEST_SELECTED", fixture.path("selected"))
             .env("TEST_STATE_FILE_OUT", fixture.path("state-file.out"))
+            .env("TEST_EXE_OUT", fixture.path("exe.out"))
+            .env("TEST_CONFIG_OUT", fixture.path("config.out"))
+            .env("TEST_DEBUG_OUT", fixture.path("debug.out"))
             .env("TEST_ACTIONS_OUT", fixture.path("actions.out"))
             .env("TEST_ROWS_OUT", fixture.path("rows.out"))
             .output()
@@ -796,6 +821,17 @@ exit {code}
         let state_file = fs::read_to_string(fixture.path("state-file.out")).unwrap();
         assert!(!state_file.is_empty());
         assert!(!PathBuf::from(&state_file).exists());
+        let exe = fs::read_to_string(fixture.path("exe.out")).unwrap();
+        assert!(PathBuf::from(&exe).exists(), "{exe}");
+        assert_eq!(
+            fs::read_to_string(fixture.path("config.out")).unwrap(),
+            fs::canonicalize(&fixture.config).unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path("debug.out")).unwrap(),
+            if debug { "1" } else { "unset" }
+        );
+        assert!(args.contains(r#""$FZFMENU_EXE" _controller"#));
         assert!(args.contains("--with-nth=2.."));
         assert_eq!(json_lines(fixture.path("items.out")).len(), 2);
         let rows = fs::read_to_string(fixture.path("rows.out")).unwrap();
@@ -826,30 +862,15 @@ fn candidate_file_paths_are_literal_and_do_not_consume_command_stdin() {
     fs::write(
         &fixture.config,
         format!(
-            r#"{config}
-on_enter = ['''execute-silent(IFS= read -r input; printf '%s\n%s' "$input" "$FZFMENU_ITEM")''']
-"#
+            "{config}\npreview = '''IFS= read -r input; printf '%s\\n%s' \"$input\" \"$FZFMENU_ITEM\"'''\n"
         ),
     )
     .unwrap();
-    let actions = stdout(
-        fixture
-            .command("j query")
-            .arg("_controller")
-            .env("TMPDIR", &tmpdir)
-            .output()
-            .unwrap(),
-    );
-    let body = actions
-        .strip_prefix("execute-silent(")
-        .unwrap()
-        .split_once(")+change-border-label(")
-        .unwrap()
-        .0
-        .replace("{q}", "'query'")
-        .replace("{f1}", file.to_str().unwrap());
-    let mut child = Command::new("sh")
-        .args(["-c", &body])
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fzfmenu"))
+        .arg("--config")
+        .arg(&fixture.config)
+        .arg("_preview")
+        .arg(&file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
