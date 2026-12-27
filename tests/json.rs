@@ -351,7 +351,7 @@ on_enter = ['''transform-header(printf '%s' {{}} | jq -jr '.item.title')''', 'ch
         let actions = stdout(fixture.controller("j query", ""));
         assert!(actions.contains("change-preview("), "{actions}");
         assert!(actions.contains(r#""$FZFMENU_EXE" _preview"#), "{actions}");
-        assert!(actions.contains("{f1}\n"), "{actions}");
+        assert!(actions.contains("{rf1}\n"), "{actions}");
         assert!(
             actions.contains("transform-header(printf '%s' {} | jq -jr '.item.title')"),
             "{actions}"
@@ -804,7 +804,7 @@ picker=${{actions##*reload(}}
 picker=${{picker%)}}
 eval "$picker" > "$TEST_ROWS_OUT"
 cut -f1 "$TEST_ROWS_OUT" > "$TEST_SELECTED"
-runner=$(python3 -c 'import os, sys; print(sys.argv[1].replace("{{+f1}}", os.environ["TEST_SELECTED"]))' "$runner")
+runner=$(python3 -c 'import os, sys; print(sys.argv[1].replace("{{+rf1}}", os.environ["TEST_SELECTED"]))' "$runner")
 eval "$runner"
 exit {code}
 "#)).unwrap();
@@ -855,7 +855,7 @@ exit {code}
             expected_tmpdir
         );
         let args = fs::read_to_string(fixture.path("args.out")).unwrap();
-        assert!(args.contains("{+f1}"));
+        assert!(args.contains("{+rf1}"));
         assert!(args.contains("_runner --cleanup"));
         assert!(!fixture.path("selected").exists());
         let state_file = fs::read_to_string(fixture.path("state-file.out")).unwrap();

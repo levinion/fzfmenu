@@ -20,13 +20,14 @@ pub fn change_border_label(label: impl AsRef<str>) -> String {
 }
 
 pub fn with_candidate_file(command: &str, multiple: bool) -> String {
-    // fzf does not quote file placeholders. Read the path literally, then pass one quoted argument.
+    // Use the raw (`r`) flag so fzf does not shell-quote the temp file path.
+    // The quoted heredoc reads the path literally, then we pass it as one quoted argument.
     let mut delimiter = "FZFMENU_FILE".to_owned();
     let tmpdir = std::env::temp_dir().to_string_lossy().into_owned();
     while tmpdir.contains(&delimiter) {
         delimiter.push('_');
     }
-    let placeholder = if multiple { "{+f1}" } else { "{f1}" };
+    let placeholder = if multiple { "{+rf1}" } else { "{rf1}" };
     format!(
         "fzfmenu_file=''\nwhile IFS= read -r line; do\nfzfmenu_file=\"$fzfmenu_file$line\n\"\ndone <<'{delimiter}'\n{placeholder}\n{delimiter}\n{command} \"${{fzfmenu_file%?}}\""
     )
@@ -86,7 +87,7 @@ mod tests {
         let action = preview_action();
         assert!(action.starts_with("change-preview("), "{action}");
         assert!(action.contains(r#""$FZFMENU_EXE" _preview"#), "{action}");
-        assert!(action.contains("{f1}"), "{action}");
+        assert!(action.contains("{rf1}"), "{action}");
         assert!(action.ends_with(')'), "{action}");
     }
 
